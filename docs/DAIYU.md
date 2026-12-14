@@ -9,3 +9,11 @@
 - 包名 `app.daiyu.virtualscreen`，与上游和代鱼主应用各自独立。公钥证书 `DAIYU_RELEASE_CERT.pem`，SHA-256 `11c1eb616fa5b26cfcc76840e202d23b7b632d591071412ef175f6481e56f948`。
 - 仅 `main` 的构建和手动运行允许进入独立的 `screen-release` 签名作业。Gradle 和测试不接触签名材料；缺少签名配置、证书不一致或可调试 APK 一律失败，不回退临时签名。
 - 下载 `daiyu-screen-release` 产物中的通用 APK。测试签名版如已安装，首次切换需卸载同包名测试版并重新配置；后续更新保留相同签名并递增版本号。请保护签名环境，勿删除或覆盖密钥。公开证书不能替代私钥。
+
+## 节点回边诊断（versionCode 10）
+
+当同一路径的子节点被 Android 判定与祖先相等时，仍跳过这条边，继续遍历兄弟节点，仍返回 `truncated=true` 和 `cycle_detected`。不额外获取父节点或查询别的窗口。每份树仅在命中时写一条运行日志（`node_cycle`）及系统日志（`DaiyuScreenCycle`），最多采样 4 条回边。未命中时不写记录。
+
+- `hits/sampled/collected/elapsed_ms`：命中次数、采样数、原始节点数、采集毫秒。`parent/slot/target`：本次遍历的父节点序号、子槽位、命中的祖先序号（从 0 开始，不是可点击节点 ID）。`depth/target_depth` 从 1 开始，`back` 为深度之差。
+- `edge`：self 自环、parent 指回上一层、ancestor 更远的祖先。`ref` 为是否同一对象。`uid/win/class/res` 只记录两者比较结果（same/diff/na/partial），`rect` 仅为边界是否一致；`children/visible` 顺序为祖先/重复节点，`scroll` 为祖先/父节点/重复节点。
+- 只对比、不输出原始标识、包名、控件类名、坐标、文本或截图。不同对象也可能代表同一控件，单项差异不等同于误判。诊断不授权对截断树发起操作。

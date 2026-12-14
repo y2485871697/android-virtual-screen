@@ -72,8 +72,11 @@ class ScreenAccessibilityService : AccessibilityService() {
                 clearCache()
                 error("NODE_WINDOW_NOT_READY")
             }
-            val activePath = HashSet<AccessibilityNodeInfo>()
-            suspend fun visit(node: AccessibilityNodeInfo, depth: Int, parentId: String?, windowId: Int) {
+            // Preserve framework equality and the original path guard; order is for diagnostics only.
+            val activePath = LinkedHashSet<AccessibilityNodeInfo>()
+            val pathOrdinals = IntArray(DEPTH_LIMIT)
+            val cycles = NodeCycleEvidence()
+            suspend fun visit(node: AccessibilityNodeInfo, depth: Int, parentId: String?, windowId: Int, slot: Int) {
                 job.ensureActive()
                 if (result.size >= NODE_LIMIT) {
                     truncationReasons += "node_limit"
@@ -89,9 +92,11 @@ class ScreenAccessibilityService : AccessibilityService() {
                 }
                 if (!activePath.add(node)) {
                     truncationReasons += "cycle_detected"
+                    cycles.record(activePath, pathOrdinals, node, slot)
                     return
                 }
                 try {
+                    pathOrdinals[depth - 1] = result.size
                     val id = "$observationId:${result.size}"
                     val bounds = Rect().also { node.getBoundsInScreen(it) }
                     val retainedNode = AccessibilityNodeInfo.obtain(node)
@@ -142,7 +147,7 @@ class ScreenAccessibilityService : AccessibilityService() {
                             break
                         }
                         node.getChild(index)?.let { child ->
-                            try { visit(child, depth + 1, id, windowId) } finally { child.recycle() }
+                            try { visit(child, depth + 1, id, windowId, index) } finally { child.recycle() }
                         }
                     }
                 } finally {
@@ -159,12 +164,16 @@ class ScreenAccessibilityService : AccessibilityService() {
                     truncationReasons += "time_limit"
                     break
                 }
-                visit(entry.second, 1, null, entry.first)
+                visit(entry.second, 1, null, entry.first, -1)
             }
             val snapshot = NodeSnapshot(observationId, displayId, roots.first().second.packageName?.toString(), result,
                 truncated = truncationReasons.isNotEmpty(), truncationReasons = truncationReasons.toList(), windows = windowSnapshots,
                 nodeLimit = NODE_LIMIT, depthLimit = DEPTH_LIMIT, childLimit = CHILD_LIMIT,
                 timeBudgetMs = SNAPSHOT_TIME_BUDGET_MS.toInt())
+            cycles.summary(result.size, SystemClock.elapsedRealtime() - startedAt)?.let { detail ->
+                runCatching { (application as? VirtualScreenApplication)?.activityLog?.runtime("node_cycle", "detected", detail) }
+                runCatching { android.util.Log.i("DaiyuScreenCycle", detail) }
+            }
             complete = true
             snapshot
         } finally {

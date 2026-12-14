@@ -5,6 +5,8 @@ import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import io.github.lejw0925.virtualscreen.core.ScreenAccessibilityService
+import io.github.lejw0925.virtualscreen.core.NodeCycleEvidence
+import org.robolectric.shadows.ShadowLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
@@ -126,6 +128,60 @@ class ScreenAccessibilityServiceTest {
         assertEquals(2, snapshot.nodes.size)
         assertTrue(snapshot.truncated)
         assertTrue("cycle_detected" in snapshot.truncationReasons)
+        val report = ShadowLog.getLogsForTag("DaiyuScreenCycle").last().msg
+        assertTrue(report, report.contains("hits=1 sampled=1 collected=2"))
+        assertTrue(report, report.contains("depth=3 parent=1 slot=0 target=0 target_depth=1 back=2 edge=parent"))
+        assertFalse(report.contains("fixture"))
+        service.onDestroy()
+    }
+
+    @Test fun skipsOnlyTheBackEdgeAndStillVisitsTheFollowingSibling() = runBlocking {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val root = node("private-root", "private-app")
+        val nested = node("private-nested", "private-app")
+        val branch = node("private-branch", "private-app")
+        val other = node("private-other", "private-app")
+        (Shadow.extract(root) as ShadowAccessibilityNodeInfo).addChild(nested)
+        (Shadow.extract(nested) as ShadowAccessibilityNodeInfo).addChild(branch)
+        (Shadow.extract(branch) as ShadowAccessibilityNodeInfo).addChild(root)
+        (Shadow.extract(root) as ShadowAccessibilityNodeInfo).addChild(other)
+        shadowOf(service).setWindowsOnDisplay(7, listOf(window(11, 7, AccessibilityWindowInfo.TYPE_APPLICATION, 1, root)))
+        val result = service.snapshot(7, "private-observation")
+        assertTrue(result.truncated)
+        assertEquals(listOf("cycle_detected"),result.truncationReasons)
+        assertEquals(4,result.nodes.size)
+        assertEquals("private-other",result.nodes.last().text)
+        val report = ShadowLog.getLogsForTag("DaiyuScreenCycle").last().msg
+        assertTrue(report, report.contains("depth=4 parent=2 slot=0 target=0 target_depth=1 back=3 edge=ancestor"))
+        assertFalse(report.contains("private-"))
+        service.onDestroy()
+    }
+
+    @Test fun samplesAreBoundedAndDoNotExposeIdsTextOrCoordinates() {
+        val node = node("private-text", "private-app").apply {
+            className = "private-class"; viewIdResourceName = "private-resource"
+            uniqueId = "private-uid"; contentDescription = "private-label"
+            setBoundsInScreen(Rect(71,81,12345,67890))
+        }
+        val cycles = NodeCycleEvidence()
+        assertEquals(null, cycles.summary(1,0))
+        repeat(20) { cycles.record(linkedSetOf(node),intArrayOf(13),node,it) }
+        val report = checkNotNull(cycles.summary(15,34))
+        assertTrue(report.startsWith("hits=20 sampled=4 collected=15 elapsed_ms=34"))
+        assertTrue(report.contains("parent=13 slot=3 target=13 target_depth=1 back=1 edge=self ref=true"))
+        assertFalse(report.contains("slot=4")); assertTrue(report.length < 2048)
+        assertFalse(report.contains("private-")); assertFalse(report.contains("12345"))
+    }
+
+    @Test fun structurallyIdenticalSiblingsDoNotProduceCycleEvidence() = runBlocking {
+        val service = Robolectric.buildService(ScreenAccessibilityService::class.java).create().get()
+        val root = node("root", "fixture")
+        val before = ShadowLog.getLogsForTag("DaiyuScreenCycle").size
+        repeat(3) { (Shadow.extract(root) as ShadowAccessibilityNodeInfo).addChild(node("row", "fixture")) }
+        shadowOf(service).setWindowsOnDisplay(7, listOf(window(11, 7, AccessibilityWindowInfo.TYPE_APPLICATION, 1, root)))
+        val result = service.snapshot(7,"obs")
+        assertFalse(result.truncated); assertEquals(4,result.nodes.size)
+        assertEquals(before,ShadowLog.getLogsForTag("DaiyuScreenCycle").size)
         service.onDestroy()
     }
 

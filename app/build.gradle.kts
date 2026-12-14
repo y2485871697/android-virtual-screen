@@ -17,8 +17,8 @@ android {
         applicationId = "app.daiyu.virtualscreen"
         minSdk = 33
         targetSdk = 37
-        versionCode = 9
-        versionName = "0.2.1-daiyu.3"
+        versionCode = 10
+        versionName = "0.2.1-daiyu.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
