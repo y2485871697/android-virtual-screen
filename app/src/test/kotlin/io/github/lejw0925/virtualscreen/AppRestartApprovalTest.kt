@@ -19,14 +19,15 @@ internal class RestartBackend(private val delegate: FakeBackend = FakeBackend(Ba
     data class Launch(val component: String, val uri: String?, val approved: Boolean)
     val launches = mutableListOf<Launch>()
     var conflict = true
+    var flags = 0
     var initialGate: CompletableDeferred<Unit>? = null
     val entered = CompletableDeferred<Unit>()
     override suspend fun launch(handle: VirtualScreenHandle, component: String, uri: String?, restartApproved: Boolean): BackendResult {
         launches += Launch(component, uri, restartApproved)
         entered.complete(Unit)
         if (!restartApproved) initialGate?.await()
-        return if (conflict && !restartApproved) BackendResult.failure("APP_RESTART_CONFIRMATION_REQUIRED")
-        else BackendResult.success("restarted" to restartApproved)
+        if (conflict) restartBlock(flags, owner = false, approved = restartApproved)?.let { return BackendResult.failure(it) }
+        return BackendResult.success("restarted" to restartApproved)
     }
 }
 
@@ -44,6 +45,29 @@ class AppRestartApprovalTest {
         return Fixture(backend, sessions, lease)
     }
     private suspend fun Fixture.launch(uri: String? = null) = sessions.launch(lease.owner, lease.token, "fixture/.Main", uri, "在虚拟屏测试应用", "Test agent")
+
+    @Test fun systemConflictNeverPromptsOrRestartsEvenWhenApproved() = runTest {
+        val f = fixture { testScheduler.currentTime }
+        f.backend.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM or android.content.pm.ApplicationInfo.FLAG_HAS_CODE
+        assertEquals("APP_RESTART_UNSUPPORTED", f.launch().code)
+        assertTrue(f.sessions.restartApprovals.pending.value.isEmpty())
+        assertEquals(listOf(false), f.backend.launches.map { it.approved })
+        assertEquals("APP_RESTART_UNSUPPORTED", restartBlock(f.backend.flags, false, true))
+        assertEquals("APP_RESTART_UNSUPPORTED", restartBlock(0, true, false))
+        assertEquals("APP_RESTART_UNSUPPORTED", restartBlock(0, true, true))
+        f.backend.conflict = false
+        assertTrue(f.launch().ok)
+    }
+
+    @Test fun approvalMustStillPassPolicyOnContinuation() = runTest {
+        val f = fixture { testScheduler.currentTime }
+        val launch = async { f.launch() }; runCurrent()
+        val request = f.sessions.restartApprovals.pending.value.single()
+        f.backend.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM
+        assertTrue(f.sessions.restartApprovals.approve(request.id))
+        assertEquals("APP_RESTART_UNSUPPORTED", launch.await().code)
+        assertTrue(f.sessions.restartApprovals.pending.value.isEmpty())
+    }
 
     @Test fun noConflictLaunchesImmediatelyWithoutApproval() = runTest {
         val f = fixture { testScheduler.currentTime }; f.backend.conflict = false

@@ -36,6 +36,7 @@ fun localizedError(l: UiLanguage,code: String): String = when(code) {
     "NODE_WINDOW_NOT_READY" -> l.text("无障碍服务已连接，但当前虚拟屏应用窗口尚未提供节点。请稍后重新观察，或使用截图。","Accessibility is connected, but the current virtual-display app window has not exposed nodes yet. Observe again shortly or request a screenshot.","無障礙服務已連線，但目前虛擬螢幕應用程式視窗尚未提供節點。請稍後重新觀察，或使用截圖。")
     "AMBIGUOUS_NODE", "INVALID_NODE_TARGET" -> l.text("目标不唯一，请重新观察并选择一个明确的节点。","The target is ambiguous. Observe again and select one specific node.","目標不唯一，請重新觀察並選擇一個明確的節點。")
     "NODE_NOT_FOUND", "NODE_TREE_TRUNCATED" -> l.text("当前观察无法确认目标，请重新观察或使用截图定位。","This observation cannot confirm the target. Observe again or locate it in a screenshot.","目前觀察無法確認目標，請重新觀察或使用截圖定位。")
+    "APP_RESTART_UNSUPPORTED" -> l.text("应用正在其他屏幕运行，虚拟屏不能强制重启此应用。请保存进度并手动关闭原任务。","This app is running on another display and cannot be restarted by Virtual Screen. Save your work and close the original task manually.","應用程式正在其他螢幕執行，虛擬螢幕不能強制重新啟動此應用程式。請儲存進度並手動關閉原工作。")
     "APP_RESTART_CONFIRMATION_REQUIRED" -> l.text("应用正在其他屏幕运行，请在手机端确认重启。","The app is running on another display. Confirm restart on the phone.","應用程式正在其他螢幕執行，請在手機端確認重新啟動。")
     "APP_MOVED_TO_PHONE" -> l.text("应用已移到手机主屏。请在虚拟屏重新打开应用，并在手机端确认重启。","The app moved to the phone display. Launch it on the virtual screen again and approve its restart on the phone.","應用程式已移到手機主螢幕。請在虛擬螢幕重新開啟應用程式，並在手機端確認重新啟動。")
     "APP_RESTART_DENIED", "APP_RESTART_CANCELLED" -> l.text("应用重启申请已拒绝或取消。","The app restart request was denied or cancelled.","應用程式重新啟動申請已拒絕或取消。")

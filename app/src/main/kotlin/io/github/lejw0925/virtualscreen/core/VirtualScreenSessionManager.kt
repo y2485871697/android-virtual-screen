@@ -440,7 +440,7 @@ class VirtualScreenSessionManager(
                 if (result.code == "APP_RESTART_CONFIRMATION_REQUIRED") {
                     if (autoApproveRestart()) {
                         autoApproved = true
-                        log.runtime("app_restart", "auto_approved", component)
+                        log.runtime("app_restart", "auto_approved")
                     } else {
                         val appName = runCatching {
                             val activity = context.packageManager.getActivityInfo(ComponentName.unflattenFromString(component)!!, 0)
@@ -460,7 +460,10 @@ class VirtualScreenSessionManager(
             val pending = ticket
             if (pending == null && !autoApproved) return initial
             // Release the backend mutex while the notification is awaiting a decision.
-            val decision = if (pending != null) restartApprovals.await(pending) else "APPROVED"
+            val decision = if (pending != null) {
+                log.runtime("app_restart", "awaiting_decision")
+                restartApprovals.await(pending).also { log.runtime("app_restart", "decision", it) }
+            } else "APPROVED"
             if (decision != "APPROVED") return OperationEnvelope.failure(decision, state.value.sessionId, "requires_observation" to true)
             return mutex.withLock {
                 verify(owner, token, expected)

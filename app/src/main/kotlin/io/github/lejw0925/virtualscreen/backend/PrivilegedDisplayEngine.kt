@@ -22,6 +22,14 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+// A notification is meaningful only for apps that this backend may restart.
+// Check again on the approved call; approval never overrides display policy.
+internal fun restartBlock(flags: Int, owner: Boolean, approved: Boolean): String? = when {
+    owner || flags and ApplicationInfo.FLAG_SYSTEM != 0 -> "APP_RESTART_UNSUPPORTED"
+    !approved -> "APP_RESTART_CONFIRMATION_REQUIRED"
+    else -> null
+}
+
 /** Runs only as root/shell. No command accepts a caller-supplied target display. */
 @SuppressLint("BlockedPrivateApi")
 internal class PrivilegedDisplayEngine : AutoCloseable {
@@ -211,8 +219,10 @@ internal class PrivilegedDisplayEngine : AutoCloseable {
         } else task.baseActivity?.packageName == target.packageName || task.topActivity?.packageName == target.packageName
         val elsewhere = runningTasks().any { matchesTarget(it) && taskDisplay(it) != displayId }
         if (elsewhere) {
-            if (!request.optBoolean("restartApproved")) return JSONObject().put("ok", false).put("code", "APP_RESTART_CONFIRMATION_REQUIRED").put("packageName", target.packageName).put("component", target.flattenToString())
-            check(info.applicationInfo!!.flags and ApplicationInfo.FLAG_SYSTEM == 0 && target.packageName != request.optString("ownerPackage")) { "APP_RESTART_UNSUPPORTED" }
+            val block = restartBlock(info.applicationInfo!!.flags, target.packageName == request.optString("ownerPackage"),
+                request.optBoolean("restartApproved"))
+            if (block != null) return JSONObject().put("ok", false).put("code", block)
+                .put("packageName", target.packageName).put("component", target.flattenToString())
             command(listOf("/system/bin/am", "force-stop", target.packageName))
             check(runningTasks().none { it.baseActivity?.packageName == target.packageName || it.topActivity?.packageName == target.packageName }) { "APP_STOP_FAILED" }
         }

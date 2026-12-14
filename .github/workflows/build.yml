@@ -31,12 +31,12 @@ jobs:
           packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
       - name: Targeted handoff, accessibility and tree tests and unsigned release
         run: |
-          ./gradlew --no-daemon :app:testDebugUnitTest --tests '*.DaiyuHandoffTest' --tests '*.SessionManagerTest' --tests '*.ControlApprovalTest' --tests '*.McpToolsTest' --tests '*.ControlLeaseManagerTest' --tests '*.ScreenAccessibilityServiceTest' --tests '*.NodeTreeFormatterTest' :app:assembleRelease
+          ./gradlew --no-daemon :app:testDebugUnitTest --tests '*.DaiyuHandoffTest' --tests '*.SessionManagerTest' --tests '*.ControlApprovalTest' --tests '*.AppRestartApprovalTest' --tests '*.McpToolsTest' --tests '*.ControlLeaseManagerTest' --tests '*.ScreenAccessibilityServiceTest' --tests '*.NodeTreeFormatterTest' :app:assembleRelease
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as E
           suites=[E.parse(f).getroot() for f in Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml')]
-          assert {s.get('name').split('.')[-1] for s in suites} == {'DaiyuHandoffTest','SessionManagerTest','ControlApprovalTest','McpToolsTest','ControlLeaseManagerTest','ScreenAccessibilityServiceTest','NodeTreeFormatterTest'}
+          assert {s.get('name').split('.')[-1] for s in suites} == {'DaiyuHandoffTest','SessionManagerTest','ControlApprovalTest','AppRestartApprovalTest','McpToolsTest','ControlLeaseManagerTest','ScreenAccessibilityServiceTest','NodeTreeFormatterTest'}
           assert all(int(s.get('tests'))>0 and not any(int(s.get(k,'0')) for k in ('failures','errors','skipped')) for s in suites)
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
