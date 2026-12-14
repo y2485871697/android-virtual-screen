@@ -13,3 +13,6 @@ __pycache__/
 dist/
 *.idsig
 *.lineage
+*.p12
+*.pfx
+*.key

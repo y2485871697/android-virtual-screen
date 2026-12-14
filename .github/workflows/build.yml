@@ -39,32 +39,104 @@ jobs:
           assert {s.get('name').split('.')[-1] for s in suites} == {'DaiyuHandoffTest','SessionManagerTest','ControlApprovalTest','McpToolsTest','ControlLeaseManagerTest'}
           assert all(int(s.get('tests'))>0 and not any(int(s.get(k,'0')) for k in ('failures','errors','skipped')) for s in suites)
           PY
-      - name: Verify isolated fork APK (CI test signature)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: daiyu-screen-tests
+          path: app/build/test-results/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: unsigned-release-input
+          path: app/build/outputs/apk/release/app-universal-release-unsigned.apk
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+  sign:
+    if: github.repository == 'y2485871697/android-virtual-screen' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: screen-release
+    timeout-minutes: 15
+    env:
+      RELEASE_CERT_SHA256: 11c1eb616fa5b26cfcc76840e202d23b7b632d591071412ef175f6481e56f948
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            docs
+            app/build.gradle.kts
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          packages: 'platform-tools build-tools;37.0.0'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned-release-input
+          path: unsigned
+      - name: Validate release identity before signing
         shell: bash
         run: |
           set -euo pipefail
           mkdir dist
           bt="$ANDROID_HOME/build-tools/37.0.0"
-          src=app/build/outputs/apk/release/app-universal-release-unsigned.apk
-          apk=dist/daiyu-screen-${GITHUB_SHA:0:8}.apk
-          "$bt/zipalign" -f -P 16 4 "$src" "$RUNNER_TEMP/aligned.apk"
-          export STORE_PASS=$(openssl rand -hex 28)
-          trap 'rm -f "$RUNNER_TEMP/ci.p12"' EXIT
-          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.p12" -storepass:env STORE_PASS -keypass:env STORE_PASS -alias test -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=Daiyu Virtual Screen CI Test'
-          "$bt/apksigner" sign --ks "$RUNNER_TEMP/ci.p12" --ks-pass env:STORE_PASS --v4-signing-enabled false --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          test "$(openssl x509 -in docs/DAIYU_RELEASE_CERT.pem -outform DER | sha256sum | awk '{print $1}')" = "$RELEASE_CERT_SHA256"
+          "$bt/zipalign" -f -P 16 4 unsigned/app-universal-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$bt/aapt2" dump badging "$RUNNER_TEMP/aligned.apk" > dist/package.txt
+          version=$(sed -n 's/^ *versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts)
+          code=$(sed -n 's/^ *versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts)
+          test -n "$version" && test -n "$code"
+          grep -Fq "package: name='app.daiyu.virtualscreen' versionCode='$code' versionName='$version'" dist/package.txt
+          if grep -q '^application-debuggable' dist/package.txt; then exit 1; fi
+          unzip -p "$RUNNER_TEMP/aligned.apk" assets/licenses/VirtualScreen.txt | cmp - LICENSE
+      - name: Sign with the dedicated, fixed virtual screen Release key
+        shell: bash
+        env:
+          SIGNING_P12: ${{ secrets.AVS_RELEASE_P12_BASE64 }}
+          SIGNING_PASS: ${{ secrets.AVS_RELEASE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SIGNING_P12" && test -n "$SIGNING_PASS"
+          key=$(mktemp "$RUNNER_TEMP/screen.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$SIGNING_P12" | base64 --decode > "$key"
+          unset SIGNING_P12
+          actual=$(openssl pkcs12 -in "$key" -clcerts -nokeys -passin env:SIGNING_PASS | openssl x509 -outform DER | sha256sum | awk '{print $1}')
+          test "$actual" = "$RELEASE_CERT_SHA256"
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" sign --ks "$key" --ks-type PKCS12 \
+            --ks-key-alias daiyu-screen-release --ks-pass env:SIGNING_PASS --key-pass env:SIGNING_PASS \
+            --debuggable-apk-permitted false --v3-signing-enabled true --v4-signing-enabled false \
+            --out "dist/daiyu-screen-release-${GITHUB_SHA:0:8}.apk" "$RUNNER_TEMP/aligned.apk"
+      - name: Verify final APK and pinned certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="dist/daiyu-screen-release-${GITHUB_SHA:0:8}.apk"
+          bt="$ANDROID_HOME/build-tools/37.0.0"
+          "$bt/zipalign" -c -P 16 4 "$apk"
           "$bt/apksigner" verify --verbose --print-certs "$apk" > dist/verified.txt
-          "$bt/aapt2" dump badging "$apk" > dist/package.txt
-          grep -q "package: name='app.daiyu.virtualscreen'" dist/package.txt
-          unzip -p "$apk" assets/licenses/VirtualScreen.txt | cmp - LICENSE
+          grep -Fxq 'Number of signers: 1' dist/verified.txt
+          grep -Fq 'Verified using v3 scheme (APK Signature Scheme v3): true' dist/verified.txt
+          test "$(awk '/certificate SHA-256 digest:/{print tolower($NF)}' dist/verified.txt | sort -u)" = "$RELEASE_CERT_SHA256"
+          "$bt/aapt2" dump badging "$apk" | cmp - dist/package.txt
           echo "$GITHUB_SHA" > dist/source_sha
-          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          cp LICENSE THIRD_PARTY_NOTICES.md docs/DAIYU_RELEASE_CERT.pem dist/
           (cd dist; sha256sum *.apk > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
         with:
-          name: daiyu-screen-ci
-          path: |
-            app/build/test-results/testDebugUnitTest/
-            dist/
-          retention-days: 14
+          name: daiyu-screen-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
