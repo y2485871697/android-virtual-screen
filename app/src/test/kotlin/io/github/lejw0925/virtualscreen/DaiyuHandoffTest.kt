@@ -78,4 +78,55 @@ class DaiyuHandoffTest {
         assertEquals(status.getLong("control_generation"),renewed.getLong("generation"))
         assertTrue(call("close_screen",JSONObject().put("lease_token",renewed.getString("lease_token")).put("finish_session",sid)).getBoolean("closed"))
     }
+
+    @Test fun dismissalWorksInEitherOrderButNotForExpansionOrStopAlone() {
+        val pip = io.github.lejw0925.virtualscreen.ui.PipDismissal()
+        pip.entered("expand"); assertNull(pip.exited()); pip.reset()
+        assertNull(pip.stopped(false)); assertNull(pip.finished())
+        pip.entered("locked"); assertNull(pip.stopped(true)); pip.reset()
+        assertNull(pip.exited())
+        pip.entered("stop-first"); assertNull(pip.stopped(true)); assertEquals("stop-first", pip.exited())
+        assertNull(pip.finished())
+        pip.entered("exit-first"); assertNull(pip.exited()); assertEquals("exit-first", pip.stopped(false))
+        pip.entered("finished"); assertEquals("finished", pip.finished()); assertNull(pip.finished())
+    }
+    @Test fun pipCloseActionIsImmutableAndScopedToDisplaySession() {
+        val context: Application = RuntimeEnvironment.getApplication()
+        val first = io.github.lejw0925.virtualscreen.ui.closePipAction(context, "first").actionIntent
+        val second = io.github.lejw0925.virtualscreen.ui.closePipAction(context, "second").actionIntent
+        assertTrue(first.isImmutable); assertNotEquals(first,second)
+        val intent = org.robolectric.Shadows.shadowOf(first).savedIntent
+        assertEquals(VirtualScreenForegroundService.ACTION_CLOSE_DISPLAY,intent.action)
+        assertEquals("first",intent.getStringExtra(RuntimeNotification.EXTRA_SESSION))
+    }
+    @Test fun releaseKeepsDisplayAndManualDismissClosesExactlyOnceAfterDetach() = runBlocking {
+        val session = open()
+        manager.releaseLease("agent",lease.token); manager.disconnectClient("agent")
+        assertTrue(manager.retainsPreview()); assertEquals(PreviewStatus.VISIBLE,manager.state.value.previewStatus)
+        assertNull(manager.leaseStatus()); assertEquals(0,root.closed)
+        assertFalse(manager.requestPhoneClose("old")); assertNull(manager.leaseStatus())
+        assertTrue(manager.requestPhoneClose(session)); assertFalse(manager.requestPhoneClose(session))
+        manager.closeFromPhone(session); manager.closeFromPhone(session)
+        assertNull(manager.state.value.displayId); assertFalse(manager.retainsPreview()); assertEquals(1,root.closed)
+        val next = (manager.acquireLease("next") as LeaseDecision.Granted).lease
+        assertTrue(manager.create(next.owner,next.token,pipHandoff=true).ok)
+        assertFalse(manager.requestPhoneClose(session)); manager.closeFromPhone(session)
+        assertEquals("next",manager.leaseStatus()?.owner); assertNotNull(manager.state.value.displayId)
+    }
+    @Test fun retainedPipRequiresFreshLeaseAndMatchingVisibleSessionAndNeverRecreates() = runBlocking {
+        val session = open(); manager.disconnectClient("agent")
+        val next = (manager.acquireLease("next") as LeaseDecision.Granted).lease
+        assertFalse(manager.resumePreview("agent",lease.token,session).ok)
+        assertFalse(manager.resumePreview("next",next.token,"stale").ok)
+        manager.previewVisibility(false); assertFalse(manager.resumePreview("next",next.token,session).ok)
+        manager.previewVisibility(true)
+        val api = McpToolRegistry(manager)
+        suspend fun resume() = api.call("create_screen",JSONObject().put("purpose","resume")
+            .put("lease_token",next.token).put("pip_handoff",true).put("resume_session",session),"next")
+            .getJSONObject("structuredContent")
+        assertTrue(resume().getBoolean("resumed")); assertEquals("remote",manager.handoffState("next"))
+        assertEquals(0,root.closed); manager.beginPhoneSession("user")
+        assertFalse(resume().getBoolean("ok")); assertEquals("phone",manager.leaseStatus()?.owner)
+        manager.closeFromPhone(session); assertFalse(resume().getBoolean("ok")); assertNull(manager.state.value.displayId)
+    }
 }

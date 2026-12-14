@@ -98,7 +98,7 @@ open class MainActivity : ComponentActivity() {
     private var openingSettings = false
     private val phoneViewer = java.util.UUID.randomUUID().toString()
     private var previewDismissed = false
-    private var managedPipSession: String? = null
+    private val dismissal = PipDismissal()
     // A restored launcher beneath the new viewer is not a request to take control.
     private var passiveHost = false
     private var remotePreview = false
@@ -109,6 +109,7 @@ open class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState); enableEdgeToEdge()
         approvalTarget = ApprovalTarget.from(intent)
         pip = isInPictureInPictureMode
+        if (pip) dismissal.entered(app.sessions.state.value.sessionId)
         remotePreview = savedInstanceState?.getBoolean("remote_preview") ?: (this is ViewerActivity && intent.getBooleanExtra("pip",false))
         launchingPreview = this is ViewerActivity && intent.getBooleanExtra("pip",false) && !pip && savedInstanceState==null
         intent.removeExtra("pip")
@@ -137,9 +138,9 @@ open class MainActivity : ComponentActivity() {
             } else ViewerScreen(app,pip,{ notifications.launch(Manifest.permission.POST_NOTIFICATIONS) },{ enterPreviewPictureInPicture() },{ openSettings() },{ openSettings("MCP") },{ openSettings("BACKEND") },{ openSettings("LOGS") })
         } }
         lifecycleScope.launch { app.sessions.state.map { Triple(it.displayId,it.frame?.width,it.frame?.height) }.distinctUntilChanged().collect { geometry ->
-            if(geometry.first==null) { passiveHost=false; endPhoneSession() }
+            if(geometry.first==null) { dismissal.reset(); passiveHost=false; endPhoneSession() }
             else if(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && hasWindowFocus()) beginPhoneSession()
-            if(this@MainActivity is ViewerActivity && geometry.first==null) finish()
+            if(geometry.first==null && (this@MainActivity is ViewerActivity || pip)) finish()
             else setPictureInPictureParams(pipParams())
         } }
         lifecycleScope.launch {
@@ -149,7 +150,7 @@ open class MainActivity : ComponentActivity() {
                     owner != null -> remotePreview = true
                     remotePreview -> {
                         remotePreview = false
-                        if(pip || launchingPreview) dismissPreview()
+                        if((pip || launchingPreview) && !app.sessions.retainsPreview()) dismissPreview()
                     }
                 }
             }
@@ -178,8 +179,9 @@ open class MainActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode,newConfig)
         pip=isInPictureInPictureMode
         app.activityLog.runtime("picture_in_picture", if (pip) "entered" else "exited")
-        if (pip && app.sessions.managedPreview()) managedPipSession = app.sessions.state.value.sessionId
-        if (!pip && !isFinishing && !previewDismissed && managedPipSession != null && app.sessions.managedPreview()) {
+        if (pip) dismissal.entered(app.sessions.state.value.sessionId)
+        else if (finishDismissal(dismissal.exited())) return
+        if (!pip && !isFinishing && !previewDismissed && app.sessions.managedPreview()) {
             // The viewer itself has left PiP. Fence input before the first full-screen focus callback.
             app.sessions.beginPhoneSession(phoneViewer)
         }
@@ -192,7 +194,10 @@ open class MainActivity : ComponentActivity() {
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if(hasFocus && !isInPictureInPictureMode && !launchingPreview && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && app.sessions.state.value.displayId!=null) beginPhoneSession()
+        if(hasFocus && !isInPictureInPictureMode && !launchingPreview && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && app.sessions.state.value.displayId!=null) {
+            dismissal.reset() // Full-screen focus confirms an expansion, not a dismissal.
+            beginPhoneSession()
+        }
     }
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
@@ -200,16 +205,24 @@ open class MainActivity : ComponentActivity() {
             enterPreviewPictureInPicture()
         }
     }
+    private fun finishDismissal(session: String?): Boolean {
+        if (session == null || previewDismissed || isChangingConfigurations || openingSettings ||
+            approvalTarget != null || app.sessions.state.value.sessionId != session) return false
+        previewDismissed = true
+        app.closeDismissedPreview(session)
+        if (!isFinishing && !isDestroyed) finish()
+        return true
+    }
     override fun onStop() {
         super.onStop()
+        val interactive = getSystemService(android.os.PowerManager::class.java).isInteractive &&
+            !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+        if (isChangingConfigurations || previewDismissed || openingSettings || !interactive) dismissal.reset()
+        else finishDismissal(dismissal.stopped(isInPictureInPictureMode))
         endPhoneSession()
     }
     override fun onDestroy() {
-        val session = managedPipSession
-        if (session != null && isFinishing && !previewDismissed && !isChangingConfigurations &&
-            app.sessions.state.value.sessionId == session && app.sessions.managedPreview()) {
-            app.closeDismissedPreview(session)
-        }
+        if (isFinishing) finishDismissal(dismissal.finished())
         endPhoneSession()
         super.onDestroy()
     }
@@ -238,7 +251,9 @@ open class MainActivity : ComponentActivity() {
     private fun pipParams(): PictureInPictureParams {
         val state=app.sessions.state.value
         val ratio=(state.frame?.let { it.width.toFloat()/it.height } ?: state.config.width.toFloat()/state.config.height).coerceIn(0.42f,2.38f)
-        return PictureInPictureParams.Builder().setAspectRatio(Rational((ratio*1000).roundToInt(),1000))
+        val builder = PictureInPictureParams.Builder()
+        state.sessionId?.let { builder.setCloseAction(closePipAction(this, it)) }
+        return builder.setAspectRatio(Rational((ratio*1000).roundToInt(),1000))
             .setSourceRectHint(android.graphics.Rect(0,0,window.decorView.width,window.decorView.height)).setAutoEnterEnabled(!passiveHost && approvalTarget == null && app.settings.flow.value.pipEnabled && state.displayId!=null && !openingSettings && !previewDismissed).setSeamlessResizeEnabled(true).build()
     }
     fun enterPreviewPictureInPicture(): Boolean = requestPreviewPictureInPicture()
@@ -291,6 +306,7 @@ open class MainActivity : ComponentActivity() {
             retainControl = app.mcp.approvals.pending.value.any { it.controllerGeneration == generation })
     }
     internal fun dismissPreview() {
+        dismissal.reset()
         previewDismissed = true
         if(pip || launchingPreview) app.sessions.previewVisibility(false)
         endPhoneSession()

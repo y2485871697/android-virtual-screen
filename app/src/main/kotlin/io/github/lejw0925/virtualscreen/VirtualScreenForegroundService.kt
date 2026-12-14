@@ -205,15 +205,7 @@ class VirtualScreenForegroundService : Service() {
             ACTION_STOP -> { app.sessions.phoneTakeover(); app.stopRuntime(); stopSelf() }
             ACTION_TAKEOVER -> if (isCurrentDisplayAction(intent)) app.sessions.phoneTakeover()
             ACTION_CLOSE_DISPLAY -> if (isCurrentDisplayAction(intent)) {
-                // Fence input immediately. The notification closes only its display, not MCP or tunnels.
-                val session = intent.getStringExtra(RuntimeNotification.EXTRA_SESSION)!!
-                app.sessions.phoneTakeover()
-                scope.launch {
-                    app.runtimeWork {
-                        runCatching { app.sessions.closeFromPhone(session) }
-                            .onFailure { app.activityLog.failure("notification_close_display", it) }
-                    }
-                }
+                app.closeDismissedPreview(intent.getStringExtra(RuntimeNotification.EXTRA_SESSION)!!)
             }
             RuntimeNotification.ACTION_UNPIN -> intent.getStringExtra(RuntimeNotification.EXTRA_SESSION)?.let { session ->
                 if (session == app.sessions.state.value.sessionId) {

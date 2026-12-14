@@ -50,7 +50,7 @@ class McpToolRegistry(private val sessions: VirtualScreenSessionManager,
                 branches=mapOf("status" to setOf("approval_id"),"cancel" to setOf("approval_id"))),
             tool(l,"get_status",t("查看状态、后端能力和当前控制方，无需租约。","Read status, backend capabilities and the current controller without a lease.","檢視狀態、後端能力和目前控制方，無需租約。"),mapOf("wait_phone_session" to string(128)),readOnly=true),
             tool(l,"get_request_receipt",t("用原 JSON-RPC id 字符串查询当前 MCP 会话最近 32 个请求的回执，无需租约。查询不会重发输入。","Look up one of this MCP session's last 32 request receipts by the original JSON-RPC id string. No lease required; never replays input.","用原 JSON-RPC id 字串查詢目前 MCP 工作階段最近 32 個請求的回執，無需租約。查詢不會重播輸入。"),mapOf("request_id" to string(128).put("minLength",1)),setOf("request_id"),readOnly=true),
-            tool(l,"create_screen",t("创建唯一虚拟屏，默认匹配手机可用分辨率和 DPI。只指定宽或高时按比例计算另一边及 DPI。需要控制租约。","Create the isolated display using the phone viewport and DPI by default. A width or height override scales the other dimension and density. Requires control.","建立唯一虛擬螢幕，預設符合手機可用解析度和 DPI。只指定寬或高時按比例計算另一邊及 DPI。需要控制租約。"),lease+display+("pip_handoff" to boolean()),lease.keys),
+            tool(l,"create_screen",t("创建唯一虚拟屏，默认匹配手机可用分辨率和 DPI。只指定宽或高时按比例计算另一边及 DPI。需要控制租约。","Create the isolated display using the phone viewport and DPI by default. A width or height override scales the other dimension and density. Requires control.","建立唯一虛擬螢幕，預設符合手機可用解析度和 DPI。只指定寬或高時按比例計算另一邊及 DPI。需要控制租約。"),lease+display+mapOf("pip_handoff" to boolean(), "resume_session" to string(128)),lease.keys),
             tool(l,"configure_screen",t("重新配置已有虚拟屏。保留未指定参数；重建显示并使旧观察失效，默认返回重建后的新观察。","Reconfigure an existing display, retaining unspecified settings. Rebuilds the display, invalidates old observations, and returns a fresh post-rebuild observation by default.","重新設定現有虛擬螢幕。保留未指定參數；重建顯示並使舊觀察失效，預設傳回重建後的新觀察。"),lease+display+after,lease.keys),
             tool(l,"close_screen",t("关闭虚拟屏并使旧观察失效。需要当前控制租约。","Close the isolated display and invalidate its observations. Requires the current control lease.","關閉虛擬螢幕並使舊觀察失效。需要目前控制租約。"),lease+("finish_session" to string(128)),lease.keys),
             tool(l,"list_apps",t("查询可启动应用，可按 query 或 package 过滤。需要控制租约，不会启动应用。","List launchable apps, optionally filtering by query or package. Requires control; does not launch apps.","查詢可啟動應用程式，可按 query 或 package 篩選。需要控制租約，不會啟動應用程式。"),lease+mapOf("query" to string(),"package" to string()),lease.keys,readOnly=true),
@@ -134,7 +134,7 @@ class McpToolRegistry(private val sessions: VirtualScreenSessionManager,
                     sessions.awaitHandback(owner,args.optString("wait_phone_session"))
                     val controller=sessions.leaseStatus(); val state=sessions.state.value; val c=state.capabilities
                     OperationEnvelope(true,sessionId=state.sessionId,values=mapOf("backend" to state.backend.wireName,"status" to state.status.name.lowercase(),"display_id" to state.displayId,
-                        "pip_handoff_v1" to true,"handoff_state" to sessions.handoffState(owner),"control_generation" to controller?.generation,
+                        "pip_handoff_v1" to true,"retain_pip_v1" to true,"handoff_state" to sessions.handoffState(owner),"control_generation" to controller?.generation,
                         "controller" to controller?.owner,"preview_status" to state.previewStatus.name.lowercase(),"lease_remaining_ms" to controller?.let { (it.expiresAtMillis-System.nanoTime()/1000000).coerceAtLeast(0) },
                         "capabilities" to mapOf("display" to c.displayCreation.name,"capture" to c.frameCapture.name,"input" to c.inputInjection.name,"nodes" to c.accessibilityNodes.name,"screen_off" to c.screenOff.name),"error_code" to state.errorCode))
                 }
@@ -142,7 +142,10 @@ class McpToolRegistry(private val sessions: VirtualScreenSessionManager,
                     val receipt=receipts.get(owner,args.getString("request_id"))
                     OperationEnvelope.success("receipt" to receipt,"receipt_found" to (receipt!=null))
                 }
-                "create_screen" -> sessions.create(owner,token,config(args),args.optBoolean("pip_handoff"))
+                "create_screen" -> if (args.has("resume_session")) {
+                    if (!args.optBoolean("pip_handoff")) OperationEnvelope.failure("RESUME_DENIED")
+                    else sessions.resumePreview(owner, token, args.getString("resume_session"))
+                } else sessions.create(owner,token,config(args),args.optBoolean("pip_handoff"))
                 "configure_screen" -> {
                     check(sessions.state.value.displayId != null) { "NO_VIRTUAL_SCREEN" }
                     withPostObservation(owner,token,sessions.configure(owner,token,config(args)),args.optString("observe_after",defaultOperationObservation))

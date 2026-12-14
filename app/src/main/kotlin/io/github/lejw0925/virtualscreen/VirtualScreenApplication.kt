@@ -114,9 +114,12 @@ class VirtualScreenApplication : Application() {
         }
     }
     internal fun closeDismissedPreview(session: String) {
-        if (sessions.state.value.sessionId != session) return
-        sessions.phoneTakeover()
-        runtimeScope.launch { sessions.closeFromPhone(session) }
+        if (!sessions.requestPhoneClose(session)) return
+        activityLog.runtime("pip_close", "requested")
+        runtimeScope.launch {
+            runCatching { runtimeWork { sessions.closeFromPhone(session) } }
+                .onFailure { activityLog.failure("pip_close", it) }
+        }
     }
     suspend fun awaitShutdown() { shutdownJob?.join() }
     @Synchronized fun stopRuntime(preserveMcp: Boolean = false) {
