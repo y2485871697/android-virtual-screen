@@ -1,6 +1,8 @@
 package io.github.lejw0925.virtualscreen.ui
 
 import android.annotation.SuppressLint
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.findViewTreeLifecycleOwner
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -80,7 +82,18 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
         fallback.invalidate()
         if (!isLive) syncInputGate()
     }
-    fun setResumed(value: Boolean) { if(value != resumed) { resumed=value; if(value) attach() else { cancelGesture(); detach() } } }
+    // Diagnostic only: detect a cancelled effect stopping a renderer already rebound to a new effect.
+    private var previewTrace: Any? = null
+    fun beginPreviewTrace(): Any = Any().also { previewTrace = it }
+    fun tracePreviewEnd(trace: Any) {
+        ViewerTouchLog.note(if (previewTrace === trace) "preview_ended" else "preview_superseded_end")
+    }
+    fun setResumed(value: Boolean) {
+        if (value == resumed) return
+        ViewerTouchLog.note(if (value) "renderer_started" else "renderer_stopped")
+        resumed=value
+        if(value) attach() else { cancelGesture(); detach() }
+    }
     override fun surfaceCreated(holder: SurfaceHolder) { ready=true; attach() }
     override fun surfaceChanged(holder: SurfaceHolder,format: Int,width: Int,height: Int) { attach() }
     override fun surfaceDestroyed(holder: SurfaceHolder) { ready=false; cancelGesture(); detach() }
@@ -134,7 +147,17 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
     @SuppressLint("ClickableViewAccessibility") override fun onInterceptTouchEvent(event: MotionEvent)=true
     @SuppressLint("ClickableViewAccessibility") override fun onTouchEvent(event: MotionEvent): Boolean {
         if(!resumed || sessionId==null || disposed) {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) ViewerTouchLog.note("inactive")
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                viewerInactiveStage(disposed,resumed,sessionId != null)?.let(ViewerTouchLog::note)
+                val owner = findViewTreeLifecycleOwner()
+                ViewerTouchLog.note(when {
+                    owner == null -> "owner_absent"
+                    owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) -> "owner_resumed"
+                    owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) -> "owner_started"
+                    else -> "owner_inactive"
+                })
+                ViewerTouchLog.note(if (isAttachedToWindow) "view_attached" else "view_detached")
+            }
             return false
         }
         val viewport=VirtualScreenViewport.fit(width,height,geometry.width,geometry.height) ?: return false

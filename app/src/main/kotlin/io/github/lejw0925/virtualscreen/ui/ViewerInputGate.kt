@@ -13,6 +13,15 @@ internal class ViewerInputGate {
     fun accepts(down: Long) = since?.let { down >= it } ?: false
 }
 
+/** Describe existing rejection conditions; never authorize a touch from diagnostics. */
+internal fun viewerInactiveStage(disposed: Boolean, started: Boolean, bound: Boolean): String? = when {
+    disposed -> "inactive_disposed"
+    !started && !bound -> "inactive_unbound"
+    !bound -> "inactive_missing_session"
+    !started -> "inactive_not_started"
+    else -> null
+}
+
 /** Fixed stages only, never record coordinates, identifiers, text or MotionEvents. */
 internal object ViewerTouchLog {
     private val last = mutableMapOf<String, Long>()

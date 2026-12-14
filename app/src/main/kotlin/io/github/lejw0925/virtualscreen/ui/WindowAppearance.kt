@@ -27,7 +27,7 @@ internal fun ComponentActivity.prepareWindowTheme(app: VirtualScreenApplication)
 }
 
 /** Native transitions and Compose page fades must expose the same background. */
-@Composable internal fun WindowAppearance(background: Color) {
+@Composable internal fun WindowAppearance(background: Color, darkStatusIcons: Boolean? = null) {
     val activity = LocalView.current.context as? ComponentActivity ?: return
     val color = background.toArgb()
     val lightBars = background.luminance() > .5f
@@ -37,7 +37,7 @@ internal fun ComponentActivity.prepareWindowTheme(app: VirtualScreenApplication)
             window.setBackgroundDrawable(color.toDrawable())
         }
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = lightBars
+            isAppearanceLightStatusBars = darkStatusIcons ?: lightBars
             isAppearanceLightNavigationBars = lightBars
         }
         if (activity is SettingsActivity && Build.VERSION.SDK_INT >= 34) {

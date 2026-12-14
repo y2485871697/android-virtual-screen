@@ -1,6 +1,8 @@
 package io.github.lejw0925.virtualscreen
 
 import android.app.Application
+import io.github.lejw0925.virtualscreen.ui.viewerDarkIcons
+import io.github.lejw0925.virtualscreen.ui.viewerInactiveStage
 import io.github.lejw0925.virtualscreen.ui.LiveDisplayView
 import io.github.lejw0925.virtualscreen.ui.ViewerInputGate
 import io.github.lejw0925.virtualscreen.ui.immersiveViewer
@@ -18,6 +20,36 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class) @Config(sdk=[34],application=Application::class)
 class DaiyuHandoffTest {
+    @Test fun viewerStatusIconsFollowTopStripNotPageBody() {
+        val frame = android.graphics.Bitmap.createBitmap(120,240,android.graphics.Bitmap.Config.ARGB_8888)
+        try {
+            frame.eraseColor(android.graphics.Color.BLACK)
+            for (x in 0 until frame.width) for (y in 0 until 12) frame.setPixel(x,y,android.graphics.Color.WHITE)
+            assertTrue(viewerDarkIcons(frame,120,240,12))
+            frame.eraseColor(android.graphics.Color.WHITE)
+            for (x in 0 until frame.width) for (y in 0 until 12) frame.setPixel(x,y,android.graphics.Color.BLACK)
+            assertFalse(viewerDarkIcons(frame,120,240,12))
+        } finally { frame.recycle() }
+    }
+    @Test fun viewerStatusIconsRespectLetterboxAndMissingFrame() {
+        val frame = android.graphics.Bitmap.createBitmap(120,120,android.graphics.Bitmap.Config.ARGB_8888)
+        frame.eraseColor(android.graphics.Color.WHITE)
+        try {
+            assertFalse(viewerDarkIcons(frame,120,240,12))
+            assertTrue(viewerDarkIcons(frame,120,120,12))
+            assertFalse(viewerDarkIcons(null,120,240,12))
+            assertFalse(viewerDarkIcons(frame,0,0,0))
+        } finally { frame.recycle() }
+        assertFalse(viewerDarkIcons(frame,120,120,12))
+    }
+    @Test fun viewerDiagnosticDistinguishesEveryInactiveGateWithoutAdmittingInput() {
+        assertEquals("inactive_disposed", viewerInactiveStage(true,false,false))
+        assertEquals("inactive_missing_session", viewerInactiveStage(false,true,false))
+        assertEquals("inactive_unbound", viewerInactiveStage(false,false,false))
+        assertEquals("inactive_not_started", viewerInactiveStage(false,false,true))
+        assertNull(viewerInactiveStage(false,true,true))
+    }
+
     @Test fun viewerImmersiveOnlyForActiveFullScreenDisplay() {
         assertTrue(immersiveViewer(true,false,false,false))
         assertFalse(immersiveViewer(false,false,false,false))

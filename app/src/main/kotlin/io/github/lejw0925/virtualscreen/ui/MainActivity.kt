@@ -106,14 +106,12 @@ open class MainActivity : ComponentActivity() {
     private var approvalTarget by mutableStateOf<ApprovalTarget?>(null)
     private fun syncViewerBars() {
         if (pip || isInPictureInPictureMode || isFinishing || isDestroyed) return
-        val immersive = immersiveViewer(app.sessions.state.value.displayId != null, pip,
-            approvalTarget != null, launchingPreview || passiveHost || previewDismissed)
+        // Edge-to-edge draws the display behind the transparent status bar. Do not
+        // hide the clock and battery or add a second inset above the mirror.
         WindowCompat.getInsetsController(window,window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (immersive) hide(WindowInsetsCompat.Type.systemBars()) else {
-                show(WindowInsetsCompat.Type.statusBars())
-                hide(WindowInsetsCompat.Type.navigationBars())
-            }
+            show(WindowInsetsCompat.Type.statusBars())
+            hide(WindowInsetsCompat.Type.navigationBars())
         }
     }
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
@@ -413,10 +411,17 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
     }
     LaunchedEffect(lifecycle,view) {
         val renderer = view ?: return@LaunchedEffect
+        // The state read inside a launched effect may be newer than its key.
+        val trace = renderer.beginPreviewTrace()
+        ViewerTouchLog.note("preview_bound")
         lifecycle.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            ViewerTouchLog.note("preview_started")
             renderer.setResumed(true)
             try { while(isActive) { withContext(Dispatchers.IO) { runCatching { if(app.sessions.state.value.displayId!=null) app.sessions.preview() } }; delay(if(live) 1000 else 350) } }
-            finally { renderer.setResumed(false) }
+            finally {
+                renderer.tracePreviewEnd(trace)
+                renderer.setResumed(false)
+            }
         }
     }
     BackHandler(state.displayId!=null || expanded || keyboard) {
@@ -424,7 +429,14 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
     }
     val imeVisible=WindowInsets.ime.getBottom(LocalDensity.current)>0
     val background=if(state.displayId!=null) Color.Black else MaterialTheme.colorScheme.background
-    WindowAppearance(background)
+    val host = LocalView.current
+    val barHeight = WindowInsets.statusBarsIgnoringVisibility.getTop(LocalDensity.current)
+    val frameForIcons = state.frame
+    val activeViewer = immersiveViewer(state.displayId != null, pip, approval = false, inactive = false)
+    val darkIcons = remember(activeViewer,frameForIcons,host.width,host.height,barHeight) {
+        if (activeViewer) viewerDarkIcons(frameForIcons,host.width,host.height,barHeight) else null
+    }
+    WindowAppearance(background, darkIcons)
     Box(Modifier.fillMaxSize().background(background).onSizeChanged {
         if (!pip && !imeVisible && !app.sessions.startingPreview()) app.settings.setViewerSize(it.width,it.height)
     }.windowInsetsPadding(if (pip || state.displayId != null) WindowInsets(0,0,0,0)
@@ -556,7 +568,7 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
         val controlWidth=if(pip) targetControlWidth else animatedControlWidth
         val cw=with(density) { controlWidth.toPx() }
         val ch=if(pip) with(density) { 32.dp.toPx() } else measured.height.takeIf { it>0 }?.toFloat() ?: with(density) { 70.dp.toPx() }
-        val top=(if (pip) 0 else WindowInsets.displayCutout.getTop(density)) + with(density) { 12.dp.toPx() }
+        val top=(if (pip) 0 else maxOf(WindowInsets.displayCutout.getTop(density),WindowInsets.statusBars.getTop(density))) + with(density) { 12.dp.toPx() }
         val bottom=maxOf(WindowInsets.displayCutout.getBottom(density),WindowInsets.navigationBarsIgnoringVisibility.getBottom(density))+with(density) { (if(pip) 10.dp else 12.dp).toPx() }
         val maxY=(h-bottom-ch).coerceAtLeast(top); val x=if(pip) ((w-cw)/2f).coerceAtLeast(0f) else if(right) (w-cw).coerceAtLeast(0f) else 0f
         val y=if(pip) maxY else (h*fraction).coerceIn(top,maxY)
