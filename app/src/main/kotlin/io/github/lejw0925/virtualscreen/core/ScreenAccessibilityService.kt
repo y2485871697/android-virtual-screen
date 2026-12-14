@@ -24,6 +24,7 @@ import java.util.LinkedHashSet
 /** Every window lookup includes the owned virtual display, including focused text. */
 class ScreenAccessibilityService : AccessibilityService() {
     private data class Saved(val node: AccessibilityNodeInfo, val signature: String, val displayId: Int)
+    private var coldCheckBlocked = false
     private val saved = mutableMapOf<String, Saved>()
     private fun log(status: String) {
         (application as? VirtualScreenApplication)?.activityLog?.runtime("accessibility_service", status)
@@ -181,13 +182,30 @@ class ScreenAccessibilityService : AccessibilityService() {
                 nodeLimit = NODE_LIMIT, depthLimit = DEPTH_LIMIT, childLimit = CHILD_LIMIT,
                 timeBudgetMs = SNAPSHOT_TIME_BUDGET_MS.toInt())
             cycles.summary(result.size, SystemClock.elapsedRealtime() - startedAt)?.let { summary ->
-                // Never spend the primary traversal's budget on diagnosis. No new roots, actions or IDs.
-                val comparison = if (truncationReasons.size != 1) "probe=other_limit" else probe?.compare(
-                    expected = { index -> saved["$observationId:$index"]?.takeIf { it.displayId == displayId }?.node },
-                    allowRead = { job.ensureActive(); !budgetExceeded() },
-                ) ?: "probe=unavailable"
+                // Neither diagnostic pass can add nodes to the snapshot or the action map.
+                fun expected(index: Int) = saved["$observationId:$index"]?.takeIf { it.displayId == displayId }?.node
+                fun allowRead(): Boolean { job.ensureActive(); return !budgetExceeded() }
+                val sample = probe
+                val comparison = if (truncationReasons.size != 1) "probe=other_limit" else
+                    sample?.compare(::expected, ::allowRead) ?: "probe=unavailable"
+                val cold = when {
+                    sample == null || truncationReasons.size != 1 -> "cold=skipped"
+                    coldCheckBlocked -> "cold=blocked"
+                    else -> sample.cold(::expected, ::allowRead, enabled = { isCacheEnabled },
+                        setEnabled = { setCacheEnabled(it) },
+                        onRestoreFailure = {
+                            coldCheckBlocked = true
+                            runCatching { android.util.Log.w("DaiyuScreenCycle", "restore=failed") }
+                        },
+                        rootAt = { id ->
+                            val window = getWindowsOnAllDisplays().get(displayId).orEmpty().singleOrNull {
+                                it.displayId == displayId && it.id == id && it.type == AccessibilityWindowInfo.TYPE_APPLICATION
+                            }
+                            if (allowRead()) window?.getRoot(0) else null
+                        })
+                }
                 job.ensureActive()
-                val detail = "$summary | $comparison"
+                val detail = "$summary | $comparison | $cold"
                 runCatching { (application as? VirtualScreenApplication)?.activityLog?.runtime("node_cycle", "detected", detail) }
                 runCatching { android.util.Log.i("DaiyuScreenCycle", detail) }
             }

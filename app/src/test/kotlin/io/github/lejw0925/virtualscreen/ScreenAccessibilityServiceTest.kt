@@ -7,6 +7,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import io.github.lejw0925.virtualscreen.core.ScreenAccessibilityService
 import io.github.lejw0925.virtualscreen.core.NodeCycleEvidence
 import io.github.lejw0925.virtualscreen.core.CyclePathProbe
+import io.github.lejw0925.virtualscreen.core.ColdCycleCheck
 import org.robolectric.shadows.ShadowLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -268,6 +269,113 @@ class ScreenAccessibilityServiceTest {
             probe.compare({ nodes[it] }, { throw kotlinx.coroutines.CancellationException("stop") })
         }.exceptionOrNull()
         assertTrue(cancellation is kotlinx.coroutines.CancellationException)
+    }
+
+    @Test fun coldReplaysSixSlotsFromFreshRootAndRestoresCache() = ring(6) { probe,nodes ->
+        var enabled = true
+        val changes = mutableListOf<Boolean>()
+        val slots = mutableListOf<Int>()
+        val report = probe.cold({ nodes[it] }, { true }, { enabled },
+            { enabled = it; changes += it; true }, { error("restore") },
+            { id -> assertFalse(enabled); assertEquals(11, id); AccessibilityNodeInfo.obtain(nodes.first()) },
+            { 0L }) { n,i -> assertFalse(enabled); slots += i; n.getChild(i) }
+        assertEquals(listOf(false,true), changes)
+        assertTrue(enabled)
+        assertEquals(listOf(1,0,1,0,1,0,1,0,1,0,1,0), slots)
+        assertTrue(report, report.contains("cold=path_repeated cold_reads=6 cold_checked=6 cold_diff=0"))
+        assertTrue(report, report.contains("closes=true hit_shape=true paired=path_repeated paired_reads=6"))
+        assertTrue(report, report.contains("restore=ok"))
+        assertFalse(report.contains("private-"))
+    }
+
+    @Test fun pairedUsesOriginalDuplicateWithCacheOffAfterSuccessfulRootReplay() = ring(3) { probe,nodes ->
+        var enabled = true
+        var reads = 0
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { node,i ->
+            assertFalse(enabled)
+            if (++reads == 4) inWindow() else node.getChild(i)
+        }
+        assertTrue(enabled); assertEquals(4, reads)
+        assertTrue(report, report.contains("cold=path_repeated"))
+        assertTrue(report, report.contains("paired=diverged paired_reads=1 paired_checked=1 paired_diff=1"))
+    }
+
+    @Test fun coldCanDisproveClosingEdgeWithoutPublishingTheReplacement() = ring(3) { probe,nodes ->
+        var enabled = true
+        var reads = 0
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+            if (++reads == 3) inWindow() else n.getChild(i)
+        }
+        assertTrue(enabled)
+        assertTrue(report, report.contains("cold=diverged cold_reads=3 cold_checked=3 cold_diff=3"))
+        assertTrue(report, report.contains("closes=false"))
+        assertFalse(report.contains("private-"))
+    }
+
+    @Test fun coldRejectsWrongWindowPackageOrChangedRootBeforeAnyChild() = ring(2) { probe,nodes ->
+        var enabled = true
+        fun check(root: AccessibilityNodeInfo, status: String) {
+            val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+                { root }, { 0L }) { _,_ -> throw AssertionError("unexpected read") }
+            assertTrue(report, report.contains("cold=$status restore=ok"))
+            assertTrue(enabled)
+        }
+        check(inWindow(12), "window_changed")
+        check(inWindow().apply { packageName = "private-other" }, "window_changed")
+        check(inWindow(), "root_changed")
+    }
+
+    @Test fun coldSharesSnapshotDeadlineAndHasOwnReadBudget() = ring(3) { probe,nodes ->
+        var clock = 0L
+        var enabled = true
+        var reads = 0
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { clock }) { n,i ->
+            clock += CyclePathProbe.BUDGET_MS; reads++; n.getChild(i)
+        }
+        assertEquals(1, reads)
+        assertTrue(report, report.contains("cold=budget")); assertTrue(enabled)
+        val late = probe.cold({ nodes[it] }, { false }, { throw AssertionError() }, { false }, {}, { null })
+        assertEquals("cold=budget", late)
+    }
+
+    @Test fun coldSkipsLongPathsWithoutTouchingTheCache() = ring(9) { probe,nodes ->
+        val report = probe.cold({ nodes[it] }, { true }, { throw AssertionError() }, { false }, {}, { null })
+        assertEquals("cold=out_of_scope", report)
+    }
+
+    @Test fun coldPreservesOffStateAndRejectsUnconfirmedDisable() {
+        val off = ColdCycleCheck.run({ false }, { throw AssertionError() }, {}) { throw AssertionError() }
+        assertEquals("cold=cache_off restore=unchanged", off)
+        val writes = mutableListOf<Boolean>()
+        val refused = ColdCycleCheck.run({ true }, { writes += it; true }, {}) { throw AssertionError() }
+        assertEquals("cold=disable_failed restore=ok", refused)
+        assertEquals(listOf(false, true), writes)
+    }
+
+    @Test fun coldRestoresAfterCancellationOrPartialSetterFailure() {
+        var enabled = true
+        val cancellation = runCatching {
+            ColdCycleCheck.run({ enabled }, { enabled = it; true }, {}) {
+                assertFalse(enabled); throw kotlinx.coroutines.CancellationException("cancelled")
+            }
+        }.exceptionOrNull()
+        assertTrue(cancellation is kotlinx.coroutines.CancellationException); assertTrue(enabled)
+        val error = ColdCycleCheck.run({ enabled }, { enabled = it; if (!it) error("private-message"); true }, {}) {
+            throw AssertionError()
+        }
+        assertEquals("cold=unavailable restore=ok", error); assertTrue(enabled)
+    }
+
+    @Test fun coldReportsRestoreFailureEvenIfReadThrows() {
+        var enabled = true
+        var blocked = false
+        val result = ColdCycleCheck.run({ enabled }, { if (it) error("private-restore"); enabled = it; true },
+            { blocked = true }) { error("private-read") }
+        assertTrue(blocked)
+        assertEquals("cold=unavailable restore=failed", result)
     }
 
     private fun node(text: String, packageName: String): AccessibilityNodeInfo =
