@@ -73,6 +73,39 @@ class VirtualScreenSessionManager(
     @Volatile private var handle: VirtualScreenHandle? = null
     private val phoneGestures = mutableMapOf<String, Int>()
     private val phoneViewers = mutableSetOf<String>()
+    // Only the creator of an opted-in display may receive control back. Never restore an old lease.
+    private data class Handoff(val owner: String, val session: String, var paused: Boolean = false)
+    private var handoff: Handoff? = null
+    @Synchronized fun handoffState(owner: String): String {
+        val link = handoff?.takeIf { it.owner == owner && it.session == state.value.sessionId } ?: return "none"
+        return when {
+            link.paused -> "phone"
+            leases.snapshot()?.owner != owner -> "ended"
+            state.value.previewStatus == PreviewStatus.VISIBLE -> "remote"
+            state.value.previewStatus == PreviewStatus.UNAVAILABLE -> "unavailable"
+            else -> "starting"
+        }
+    }
+    @Synchronized fun managedPreview(): Boolean = handoff != null
+    @Synchronized fun startingPreview(): Boolean = handoff?.let { handoffState(it.owner) == "starting" } == true
+    suspend fun awaitHandback(owner: String, session: String) {
+        if (session.isBlank() || session != state.value.sessionId || handoffState(owner) != "phone") return
+        withTimeoutOrNull(3500) {
+            state.first { it.sessionId != session || handoffState(owner) != "phone" }
+        }
+    }
+    // Called under the same monitor as takeover. Merely losing focus or opening Settings is NOT a handback.
+    private fun restoreOnPip(): Boolean {
+        val link = handoff?.takeIf { it.paused && it.session == state.value.sessionId } ?: return false
+        if (phoneViewers.isNotEmpty() || phoneGestures.isNotEmpty() || state.value.previewStatus != PreviewStatus.VISIBLE) return true
+        val current = leases.snapshot()
+        if (current != null && current.owner != PHONE_CLIENT) { handoff = null; return false }
+        val fresh = leases.takeover(link.owner)
+        link.paused = false
+        fence(); update { it.copy(lease = fresh) }
+        log.runtime("handoff", "returned")
+        return true
+    }
     val phoneViewerActive: Boolean get() = synchronized(this) { phoneViewers.isNotEmpty() }
     private var latest: ScreenObservation? = null
     private var latestNodes: NodeSnapshot? = null
@@ -174,7 +207,7 @@ class VirtualScreenSessionManager(
     @Synchronized fun leaseStatus(): Lease? {
         retainPhoneViewerLease()
         val current = leases.snapshot()
-        if (current?.generation != state.value.lease?.generation) fence()
+        if (current?.generation != state.value.lease?.generation) { handoff = null; fence() }
         update { it.copy(lease = current) }
         return current
     }
@@ -193,14 +226,20 @@ class VirtualScreenSessionManager(
         retainPhoneViewerLease()
         val result = leases.acquire(clientId)
         if (result is LeaseDecision.Granted) {
-            if (state.value.lease?.generation != result.lease.generation) fence()
+            if (state.value.lease?.generation != result.lease.generation) {
+                handoff = null
+                fence()
+            }
             update { it.copy(lease = result.lease) }
         }
         return result
     }
     @Synchronized internal fun touchLease(clientId: String, token: String): LeaseDecision = leases.touch(clientId, token).also { if (it is LeaseDecision.Granted) update { s -> s.copy(lease = it.lease) } }
     @Synchronized fun releaseLease(clientId: String, token: String): LeaseDecision = leases.release(clientId, token).also {
-        if (it is LeaseDecision.Granted) { fence(); update { s -> s.copy(lease = null) } }
+        if (it is LeaseDecision.Granted) {
+            if (handoff?.owner == clientId) handoff = null
+            fence(); update { s -> s.copy(lease = null) }
+        }
     }
     @Synchronized fun beginPhoneGesture(): Lease {
         val held = leases.snapshot()
@@ -213,7 +252,7 @@ class VirtualScreenSessionManager(
     @Synchronized fun finishPhoneControl(token: String) {
         val count = phoneGestures[token] ?: 0
         if (count > 1) phoneGestures[token] = count - 1 else phoneGestures.remove(token)
-        if (phoneViewers.isNotEmpty() || phoneGestures.containsKey(token)) return
+        if (phoneViewers.isNotEmpty() || phoneGestures.containsKey(token) || restoreOnPip()) return
         leases.snapshot()?.takeIf { it.owner==PHONE_CLIENT && it.token==token }?.let { releaseLease(it.owner,it.token) }
     }
     /** Keeps the phone lease for the duration of a full-screen local viewer. */
@@ -229,11 +268,11 @@ class VirtualScreenSessionManager(
     /** Releases only the phone-owned lease when the viewer returns to PiP/background. */
     @Synchronized fun endPhoneSession(viewer: String, retainControl: Boolean = false) {
         if (!phoneViewers.remove(viewer) || phoneViewers.isNotEmpty()) return
-        if (retainControl || phoneGestures.isNotEmpty()) return
+        if (retainControl || phoneGestures.isNotEmpty() || restoreOnPip()) return
         leases.snapshot()?.takeIf { it.owner == PHONE_CLIENT }?.let { releaseLease(it.owner, it.token) }
     }
     private fun retainPhoneViewerLease() {
-        if (phoneViewers.isEmpty()) return
+        if (phoneViewers.isEmpty() && handoff?.paused != true) return
         val current = leases.snapshot()
         if (current?.owner == PHONE_CLIENT) leases.touch(current.owner, current.token)
         else phoneTakeover()
@@ -241,11 +280,20 @@ class VirtualScreenSessionManager(
     fun allowRemoteControl() {
         leases.snapshot()?.takeIf { it.owner==PHONE_CLIENT }?.let { finishPhoneControl(it.token) }
     }
-    fun disconnectClient(clientId: String) {
+    @Synchronized fun disconnectClient(clientId: String) {
+        if (handoff?.owner == clientId) handoff = null
         restartApprovals.forgetClient(clientId)
         leases.snapshot()?.takeIf { it.owner == clientId }?.let { releaseLease(clientId, it.token) }
     }
     @Synchronized fun phoneTakeover(): Lease {
+        handoff?.let { link ->
+            if (!link.paused && leases.snapshot()?.owner != link.owner) handoff = null
+            else {
+                link.paused = true
+                update { it.copy(previewStatus = PreviewStatus.HIDDEN) }
+                log.runtime("handoff", "phone")
+            }
+        }
         phoneGestures.clear()
         val lease = leases.takeover(PHONE_CLIENT)
         fence(); update { it.copy(lease = lease) }
@@ -254,11 +302,13 @@ class VirtualScreenSessionManager(
     /** Approval is valid only for the controller shown in that notification. */
     @Synchronized fun approveControl(clientId: String, expectedGeneration: Long, releasePhoneViewer: Boolean = false): LeaseDecision {
         val held = leases.snapshot()
+        if (handoff?.paused == true) return LeaseDecision.Rejected("PHONE_VIEWER_ACTIVE", held?.owner)
         if (held?.generation != expectedGeneration) return LeaseDecision.Rejected("CONTROL_CHANGED", held?.owner)
         if (phoneGestures.isNotEmpty()) return LeaseDecision.Rejected("PHONE_GESTURE_ACTIVE", held.owner)
         if (phoneViewers.isNotEmpty() && !releasePhoneViewer) return LeaseDecision.Rejected("PHONE_VIEWER_ACTIVE", held.owner)
         // Only an explicit decision in the phone dialog may end local viewing.
         if (releasePhoneViewer) phoneViewers.clear()
+        handoff = null
         val lease = leases.takeover(clientId)
         fence(); update { it.copy(lease = lease) }
         return LeaseDecision.Granted(lease)
@@ -273,7 +323,7 @@ class VirtualScreenSessionManager(
     private fun requireHandle() = handle ?: error("NO_VIRTUAL_SCREEN")
     private fun verify(owner: String, token: String, expected: Long) { check(epoch.get() == expected && leases.check(owner, token)) { "CONTROL_CHANGED" } }
 
-    suspend fun create(owner: String, token: String, config: VirtualScreenConfig = defaultDisplayConfig): OperationEnvelope = mutex.withLock {
+    suspend fun create(owner: String, token: String, config: VirtualScreenConfig = defaultDisplayConfig, pipHandoff: Boolean = false): OperationEnvelope = mutex.withLock {
         requireLease(owner, token)
         check(handle == null) { "DISPLAY_ALREADY_ACTIVE" }
         val expected = epoch.get()
@@ -284,11 +334,14 @@ class VirtualScreenSessionManager(
             handle = created
             try { verify(owner, token, expected) } catch (failure: Exception) { withContext(NonCancellable) { closeInternal() }; throw failure }
             val sid = UUID.randomUUID().toString()
-            epoch.incrementAndGet()
-            update { it.copy(status = SessionStatus.RUNNING, sessionId = sid, displayId = created.displayId,
+            synchronized(this@VirtualScreenSessionManager) {
+                if (pipHandoff) handoff = Handoff(owner, sid)
+                epoch.incrementAndGet()
+                update { it.copy(status = SessionStatus.RUNNING, sessionId = sid, displayId = created.displayId,
                 config = config, observationId = null, observationGeneration = epoch.get(),
                 capabilities = it.capabilities.copy(displayCreation = CapabilityStatus.AVAILABLE, frameCapture = CapabilityStatus.UNKNOWN, inputInjection = CapabilityStatus.UNKNOWN,
                     screenOff = if (config.allowScreenOff) CapabilityStatus.UNKNOWN else CapabilityStatus.UNAVAILABLE)) }
+            }
             OperationEnvelope(true, sessionId = sid, values = mapOf("display_id" to created.displayId, "generation" to epoch.get()))
         } catch (failure: CancellationException) {
             withContext(NonCancellable) { closeInternal() }; throw failure
@@ -302,8 +355,24 @@ class VirtualScreenSessionManager(
         close(owner, token)
         return create(owner, token, config)
     }
-    suspend fun close(owner: String, token: String): OperationEnvelope = mutex.withLock {
-        requireLease(owner, token); fence(); closeInternal(); OperationEnvelope.success("closed" to true)
+    suspend fun close(owner: String, token: String, finishSession: String? = null): OperationEnvelope = mutex.withLock {
+        val close = synchronized(this@VirtualScreenSessionManager) {
+            if (finishSession != null) {
+                val link = handoff
+                if (link == null || link.session != finishSession || link.owner != owner || state.value.sessionId != finishSession)
+                    return@synchronized false
+                if (link.paused || phoneViewers.isNotEmpty() || phoneGestures.isNotEmpty() || leases.snapshot()?.owner == PHONE_CLIENT) {
+                    handoff = null // The task ended during takeover. No delayed close or automatic return.
+                    return@synchronized false
+                }
+            }
+            requireLease(owner, token)
+            handoff = null
+            fence()
+            true
+        }
+        if (close) closeInternal()
+        OperationEnvelope.success("closed" to close)
     }
     suspend fun shutdown() = mutex.withLock { fence(); closeInternal(); leases.clear(); update { it.copy(lease = null) } }
     /** A stale notification must never close a newer virtual display. */
@@ -312,6 +381,7 @@ class VirtualScreenSessionManager(
         fence(); closeInternal(); leases.clear(); update { it.copy(lease = null) }
     }
     private suspend fun closeInternal() {
+        synchronized(this@VirtualScreenSessionManager) { handoff = null }
         val current = handle
         try { if (current != null) backend().close(current) }
         finally {
@@ -412,10 +482,14 @@ class VirtualScreenSessionManager(
             return@withLock BackendResult.success("preview_requested" to false)
         }
         val result=backend().showPreview(requireHandle())
-        update { it.copy(previewStatus=if(!result.ok) PreviewStatus.UNAVAILABLE else if(it.previewStatus==PreviewStatus.VISIBLE) PreviewStatus.VISIBLE else PreviewStatus.REQUESTED) }
+        update { it.copy(previewStatus=if(!result.ok || it.previewStatus==PreviewStatus.UNAVAILABLE) PreviewStatus.UNAVAILABLE else if(it.previewStatus==PreviewStatus.VISIBLE) PreviewStatus.VISIBLE else PreviewStatus.REQUESTED) }
         result
     }
-    fun previewVisibility(visible: Boolean) { update { it.copy(previewStatus=if(visible) PreviewStatus.VISIBLE else PreviewStatus.HIDDEN) } }
+    @Synchronized fun previewVisibility(visible: Boolean) {
+        update { it.copy(previewStatus=if(visible) PreviewStatus.VISIBLE else PreviewStatus.HIDDEN) }
+        if (visible) restoreOnPip()
+    }
+    @Synchronized fun previewUnavailable() { update { it.copy(previewStatus=PreviewStatus.UNAVAILABLE) } }
     suspend fun nodes(owner: String, token: String, observationId: String): Result<NodeSnapshot> = safeResult {
         mutex.withLock {
             requireLease(owner, token); requireObservation(observationId)

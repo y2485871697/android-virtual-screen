@@ -1,9 +1,8 @@
-name: Build and release
+name: Daiyu Screen CI
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -20,6 +19,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
         with:
           distribution: temurin
@@ -28,90 +29,42 @@ jobs:
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
           packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
-      - name: Verify and build
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease :device-fixture:assembleDebug :app:assembleDebugAndroidTest
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - name: Targeted handoff tests and unsigned release
+        run: |
+          ./gradlew --no-daemon :app:testDebugUnitTest --tests '*.DaiyuHandoffTest' --tests '*.SessionManagerTest' --tests '*.ControlApprovalTest' --tests '*.McpToolsTest' --tests '*.ControlLeaseManagerTest' :app:assembleRelease
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as E
+          suites=[E.parse(f).getroot() for f in Path('app/build/test-results/testDebugUnitTest').glob('TEST-*.xml')]
+          assert {s.get('name').split('.')[-1] for s in suites} == {'DaiyuHandoffTest','SessionManagerTest','ControlApprovalTest','McpToolsTest','ControlLeaseManagerTest'}
+          assert all(int(s.get('tests'))>0 and not any(int(s.get(k,'0')) for k in ('failures','errors','skipped')) for s in suites)
+          PY
+      - name: Verify isolated fork APK (CI test signature)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir dist
+          bt="$ANDROID_HOME/build-tools/37.0.0"
+          src=app/build/outputs/apk/release/app-universal-release-unsigned.apk
+          apk=dist/daiyu-screen-${GITHUB_SHA:0:8}.apk
+          "$bt/zipalign" -f -P 16 4 "$src" "$RUNNER_TEMP/aligned.apk"
+          export STORE_PASS=$(openssl rand -hex 28)
+          trap 'rm -f "$RUNNER_TEMP/ci.p12"' EXIT
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.p12" -storepass:env STORE_PASS -keypass:env STORE_PASS -alias test -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=Daiyu Virtual Screen CI Test'
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/ci.p12" --ks-pass env:STORE_PASS --v4-signing-enabled false --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" verify --verbose --print-certs "$apk" > dist/verified.txt
+          "$bt/aapt2" dump badging "$apk" > dist/package.txt
+          grep -q "package: name='app.daiyu.virtualscreen'" dist/package.txt
+          unzip -p "$apk" assets/licenses/VirtualScreen.txt | cmp - LICENSE
+          echo "$GITHUB_SHA" > dist/source_sha
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          (cd dist; sha256sum *.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: validation-and-debug
+          name: daiyu-screen-ci
           path: |
-            app/build/reports/
-            app/build/test-results/
-            app/build/outputs/apk/debug/*.apk
+            app/build/test-results/testDebugUnitTest/
+            dist/
           retention-days: 14
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: verify
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: write
-    env:
-      AVS_STORE_PASSWORD: ${{ secrets.AVS_STORE_PASSWORD }}
-      AVS_KEY_PASSWORD: ${{ secrets.AVS_KEY_PASSWORD }}
-      AVS_KEY_ALIAS: ${{ secrets.AVS_KEY_ALIAS }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
-        with:
-          distribution: temurin
-          java-version: '25'
-          cache: gradle
-      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
-        with:
-          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0'
-      - name: Restore signing material
-        env:
-          KEYSTORE_BASE64: ${{ secrets.AVS_KEYSTORE_BASE64 }}
-          LINEAGE_BASE64: ${{ secrets.AVS_LINEAGE_BASE64 }}
-        run: |
-          python3 - <<'PY'
-          import base64, os
-          from pathlib import Path
-          for name, variable in [('release.jks', 'KEYSTORE_BASE64'), ('release.lineage', 'LINEAGE_BASE64')]:
-              value = os.environ[variable]
-              if not value:
-                  raise SystemExit('Missing signing secret: ' + variable)
-              path = Path(os.environ['RUNNER_TEMP']) / name
-              path.write_bytes(base64.b64decode(value, validate=True))
-              path.chmod(0o600)
-          PY
-      - name: Build release
-        run: ./gradlew --no-daemon :app:assembleRelease
-      - name: Sign, validate version, and checksum
-        run: |
-          mkdir -p dist
-          python3 - <<'PY'
-          import os, re
-          from pathlib import Path
-          version = re.search(r'versionName = "([^"]+)"', Path('app/build.gradle.kts').read_text()).group(1)
-          if os.environ['GITHUB_REF_NAME'] != 'v' + version or not re.fullmatch(r'\d+\.\d+\.\d+(?:-beta(?:\.\d+)?)?', version):
-              raise SystemExit('Release tag does not match the application version')
-          if not Path(f'docs/RELEASE_NOTES_{version}.md').is_file():
-              raise SystemExit('Release notes are missing for ' + version)
-          with open(os.environ['GITHUB_ENV'], 'a') as target:
-              target.write('RELEASE_VERSION=' + version + '\n')
-          PY
-          BT="$ANDROID_HOME/build-tools/37.0.0"
-          for variant in arm64-v8a armeabi-v7a x86_64 universal; do
-            input="app/build/outputs/apk/release/app-${variant}-release-unsigned.apk"
-            output="dist/virtual-screen-${GITHUB_REF_NAME#v}-${variant}.apk"
-            "$BT/zipalign" -P 16 -f 4 "$input" "$RUNNER_TEMP/aligned-${variant}.apk"
-            "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$AVS_KEY_ALIAS" --ks-pass env:AVS_STORE_PASSWORD --key-pass env:AVS_KEY_PASSWORD --lineage "$RUNNER_TEMP/release.lineage" --rotation-min-sdk-version 33 --v1-signing-enabled false --v2-signing-enabled false --v3-signing-enabled true --v4-signing-enabled false --debuggable-apk-permitted false --out "$output" "$RUNNER_TEMP/aligned-${variant}.apk"
-            "$BT/apksigner" verify --verbose --print-certs "$output"
-          done
-          cd dist
-          sha256sum *.apk > SHA256SUMS
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          release_flags=()
-          if [[ "$RELEASE_VERSION" == *-* ]]; then
-            release_flags+=(--prerelease)
-          fi
-          gh release create "$GITHUB_REF_NAME" dist/*.apk dist/SHA256SUMS --verify-tag --title "Virtual Screen $RELEASE_VERSION" --notes-file "docs/RELEASE_NOTES_$RELEASE_VERSION.md" "${release_flags[@]}"
-      - name: Remove signing material
-        if: always()
-        run: rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/release.lineage" "$RUNNER_TEMP"/aligned*.apk

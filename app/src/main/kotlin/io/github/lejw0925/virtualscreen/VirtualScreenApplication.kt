@@ -113,6 +113,11 @@ class VirtualScreenApplication : Application() {
             finally { mutableMcpChanging.value = false }
         }
     }
+    internal fun closeDismissedPreview(session: String) {
+        if (sessions.state.value.sessionId != session) return
+        sessions.phoneTakeover()
+        runtimeScope.launch { sessions.closeFromPhone(session) }
+    }
     suspend fun awaitShutdown() { shutdownJob?.join() }
     @Synchronized fun stopRuntime(preserveMcp: Boolean = false) {
         if(!preserveMcp) rememberMcp(false)

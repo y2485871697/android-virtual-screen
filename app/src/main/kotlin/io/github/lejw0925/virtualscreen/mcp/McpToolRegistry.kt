@@ -48,11 +48,11 @@ class McpToolRegistry(private val sessions: VirtualScreenSessionManager,
             tool(l,"request_control",t("控制权被手机或其他 Agent 占用时，发送通知申请接管。用户可允许一次或始终允许；立即返回 pending，不阻塞服务。用 action=status 和 approval_id 每秒查询，获批后使用新 lease_token 并重新观察。始终允许仅自动接管手机占用，不能绕过其他 Agent 的审批。","Request occupied control through a phone notification. The user can allow once or always. Returns pending immediately; poll action=status with approval_id once per second. Approval returns a new lease_token; observe again. Always allow applies only to phone occupancy; competing agents still require approval.","控制權被手機或其他 Agent 佔用時，傳送通知申請接管。使用者可允許一次或始終允許；立即傳回 pending。用 action=status 和 approval_id 每秒查詢，獲批後使用新 lease_token 並重新觀察。始終允許僅自動接管手機佔用，其他 Agent 仍需審批。"),
                 mapOf("action" to choice("request","status","cancel"),"approval_id" to string(128)),setOf("action"),
                 branches=mapOf("status" to setOf("approval_id"),"cancel" to setOf("approval_id"))),
-            tool(l,"get_status",t("查看状态、后端能力和当前控制方，无需租约。","Read status, backend capabilities and the current controller without a lease.","檢視狀態、後端能力和目前控制方，無需租約。"),readOnly=true),
+            tool(l,"get_status",t("查看状态、后端能力和当前控制方，无需租约。","Read status, backend capabilities and the current controller without a lease.","檢視狀態、後端能力和目前控制方，無需租約。"),mapOf("wait_phone_session" to string(128)),readOnly=true),
             tool(l,"get_request_receipt",t("用原 JSON-RPC id 字符串查询当前 MCP 会话最近 32 个请求的回执，无需租约。查询不会重发输入。","Look up one of this MCP session's last 32 request receipts by the original JSON-RPC id string. No lease required; never replays input.","用原 JSON-RPC id 字串查詢目前 MCP 工作階段最近 32 個請求的回執，無需租約。查詢不會重播輸入。"),mapOf("request_id" to string(128).put("minLength",1)),setOf("request_id"),readOnly=true),
-            tool(l,"create_screen",t("创建唯一虚拟屏，默认匹配手机可用分辨率和 DPI。只指定宽或高时按比例计算另一边及 DPI。需要控制租约。","Create the isolated display using the phone viewport and DPI by default. A width or height override scales the other dimension and density. Requires control.","建立唯一虛擬螢幕，預設符合手機可用解析度和 DPI。只指定寬或高時按比例計算另一邊及 DPI。需要控制租約。"),lease+display,lease.keys),
+            tool(l,"create_screen",t("创建唯一虚拟屏，默认匹配手机可用分辨率和 DPI。只指定宽或高时按比例计算另一边及 DPI。需要控制租约。","Create the isolated display using the phone viewport and DPI by default. A width or height override scales the other dimension and density. Requires control.","建立唯一虛擬螢幕，預設符合手機可用解析度和 DPI。只指定寬或高時按比例計算另一邊及 DPI。需要控制租約。"),lease+display+("pip_handoff" to boolean()),lease.keys),
             tool(l,"configure_screen",t("重新配置已有虚拟屏。保留未指定参数；重建显示并使旧观察失效，默认返回重建后的新观察。","Reconfigure an existing display, retaining unspecified settings. Rebuilds the display, invalidates old observations, and returns a fresh post-rebuild observation by default.","重新設定現有虛擬螢幕。保留未指定參數；重建顯示並使舊觀察失效，預設傳回重建後的新觀察。"),lease+display+after,lease.keys),
-            tool(l,"close_screen",t("关闭虚拟屏并使旧观察失效。需要当前控制租约。","Close the isolated display and invalidate its observations. Requires the current control lease.","關閉虛擬螢幕並使舊觀察失效。需要目前控制租約。"),lease,lease.keys),
+            tool(l,"close_screen",t("关闭虚拟屏并使旧观察失效。需要当前控制租约。","Close the isolated display and invalidate its observations. Requires the current control lease.","關閉虛擬螢幕並使舊觀察失效。需要目前控制租約。"),lease+("finish_session" to string(128)),lease.keys),
             tool(l,"list_apps",t("查询可启动应用，可按 query 或 package 过滤。需要控制租约，不会启动应用。","List launchable apps, optionally filtering by query or package. Requires control; does not launch apps.","查詢可啟動應用程式，可按 query 或 package 篩選。需要控制租約，不會啟動應用程式。"),lease+mapOf("query" to string(),"package" to string()),lease.keys,readOnly=true),
             tool(l,"launch_app",t("在虚拟屏启动 component，可传 uri。启动会使旧观察失效，默认直接返回启动后的新观察；跨屏冲突时等待手机通知确认重启，最长两分钟。","Launch component on the isolated display with an optional uri. Launching invalidates the old observation and returns a fresh post-launch observation by default. Cross-display conflicts await phone restart approval for up to two minutes.","在虛擬螢幕啟動 component，可傳 uri。啟動會使舊觀察失效，預設直接傳回啟動後的新觀察；跨螢幕衝突時等待手機通知確認重新啟動，最長兩分鐘。"),lease+after+mapOf("component" to string().put("minLength",1),"uri" to string()),lease.keys+"component"),
             tool(l,"observe",t("取得新观察，默认只返回 compact 节点树，不采集截图。mode=screenshot/both 显式请求图片；format=full 返回预算内节点及完整字段，最多 2000 个。compact 保留可读内容和交互目标，并省略默认状态键。节点含窗口归属、hint 和 stateDescription；树采集上限为 5000 节点、100 层、每节点 1000 个子项；输出最多 2000 节点，单次采集时间预算 1500 毫秒。","Get a fresh observation. Defaults to a compact node tree without image capture. Set mode=screenshot/both to request an image; format=full returns collected nodes and full fields within budget, up to 2,000. Compact keeps readable content and interaction targets while omitting default state keys. Nodes include window ownership, hints and state descriptions. Collection limits: 5,000 nodes, depth 100 and 1,000 children per node; output is capped at 2,000 nodes with a 1,500 ms collection budget.","取得新觀察，預設只傳回 compact 節點樹，不擷取截圖。mode=screenshot/both 可明確要求圖片；format=full 傳回預算內節點與完整欄位，最多 2000 個。compact 保留可讀內容和互動目標，並省略預設狀態鍵。節點包含視窗歸屬、hint 和 stateDescription；樹採集上限為 5000 個節點、100 層、每節點 1000 個子項；輸出最多 2000 個節點，單次採集時間預算 1500 毫秒。"),
@@ -131,8 +131,10 @@ class McpToolRegistry(private val sessions: VirtualScreenSessionManager,
                     else -> approvals.cancel(owner,args.getString("approval_id"))
                 }
                 "get_status" -> {
+                    sessions.awaitHandback(owner,args.optString("wait_phone_session"))
                     val controller=sessions.leaseStatus(); val state=sessions.state.value; val c=state.capabilities
                     OperationEnvelope(true,sessionId=state.sessionId,values=mapOf("backend" to state.backend.wireName,"status" to state.status.name.lowercase(),"display_id" to state.displayId,
+                        "pip_handoff_v1" to true,"handoff_state" to sessions.handoffState(owner),"control_generation" to controller?.generation,
                         "controller" to controller?.owner,"preview_status" to state.previewStatus.name.lowercase(),"lease_remaining_ms" to controller?.let { (it.expiresAtMillis-System.nanoTime()/1000000).coerceAtLeast(0) },
                         "capabilities" to mapOf("display" to c.displayCreation.name,"capture" to c.frameCapture.name,"input" to c.inputInjection.name,"nodes" to c.accessibilityNodes.name,"screen_off" to c.screenOff.name),"error_code" to state.errorCode))
                 }
@@ -140,12 +142,12 @@ class McpToolRegistry(private val sessions: VirtualScreenSessionManager,
                     val receipt=receipts.get(owner,args.getString("request_id"))
                     OperationEnvelope.success("receipt" to receipt,"receipt_found" to (receipt!=null))
                 }
-                "create_screen" -> sessions.create(owner,token,config(args))
+                "create_screen" -> sessions.create(owner,token,config(args),args.optBoolean("pip_handoff"))
                 "configure_screen" -> {
                     check(sessions.state.value.displayId != null) { "NO_VIRTUAL_SCREEN" }
                     withPostObservation(owner,token,sessions.configure(owner,token,config(args)),args.optString("observe_after",defaultOperationObservation))
                 }
-                "close_screen" -> sessions.close(owner,token)
+                "close_screen" -> sessions.close(owner,token,args.optString("finish_session").takeIf { it.isNotBlank() })
                     "launch_app" -> withPostObservation(owner,token,
                         sessions.launch(owner,token,args.getString("component"),args.optString("uri").takeIf(String::isNotBlank),purpose,clientName(owner)),
                         args.optString("observe_after",defaultOperationObservation))

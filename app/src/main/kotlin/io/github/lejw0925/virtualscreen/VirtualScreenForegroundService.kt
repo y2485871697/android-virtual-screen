@@ -111,7 +111,8 @@ class VirtualScreenForegroundService : Service() {
             }.distinctUntilChanged().collect { control ->
                 if(control != null && app.sessions.state.value.previewStatus != PreviewStatus.VISIBLE) {
                     // Fixed viewer starts directly into PiP without a full-screen task switch.
-                    runCatching { app.sessions.showRemotePreview() }
+                    if (app.settings.flow.value.pipEnabled) runCatching { app.sessions.showRemotePreview() }
+                    else app.sessions.previewUnavailable()
                 }
             }
         }

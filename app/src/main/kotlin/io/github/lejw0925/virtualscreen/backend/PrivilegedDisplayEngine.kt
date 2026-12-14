@@ -134,7 +134,7 @@ internal class PrivilegedDisplayEngine : AutoCloseable {
             check(appOps.checkOpNoThrow(android.app.AppOpsManager.OPSTR_PICTURE_IN_PICTURE,appUid,ownerPackage)==android.app.AppOpsManager.MODE_ALLOWED) { "PREVIEW_UNAVAILABLE" }
             // Fixed, read-only phone-side viewer; this API cannot launch an arbitrary main-display app.
             val intent=android.content.Intent().setClassName(io.github.lejw0925.virtualscreen.BuildConfig.APPLICATION_ID,
-                io.github.lejw0925.virtualscreen.BuildConfig.APPLICATION_ID+".ui.ViewerActivity")
+                io.github.lejw0925.virtualscreen.ui.ViewerActivity::class.java.name)
                 .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION)
                 .putExtra("pip",true)
             val activityManager=ActivityManager::class.java.getDeclaredMethod("getService").invoke(null)
