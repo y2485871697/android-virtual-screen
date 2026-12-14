@@ -72,6 +72,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -409,18 +410,22 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
             }
         }
     }
-    LaunchedEffect(lifecycle,view) {
-        val renderer = view ?: return@LaunchedEffect
-        // The state read inside a launched effect may be newer than its key.
-        val trace = renderer.beginPreviewTrace()
-        ViewerTouchLog.note("preview_bound")
-        lifecycle.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            ViewerTouchLog.note("preview_started")
-            renderer.setResumed(true)
-            try { while(isActive) { withContext(Dispatchers.IO) { runCatching { if(app.sessions.state.value.displayId!=null) app.sessions.preview() } }; delay(if(live) 1000 else 350) } }
-            finally {
-                renderer.tracePreviewEnd(trace)
-                renderer.setResumed(false)
+    // Capture the key itself. A coroutine launched for a null view must never bind a later one.
+    val renderer = view
+    if (renderer != null) {
+        // Lifecycle owns the renderer. Cancelling an in-flight preview read cannot stop it.
+        LifecycleStartEffect(renderer, lifecycleOwner = lifecycle) {
+            val owner = renderer.beginPreview()
+            onStopOrDispose { if (owner != null) renderer.endPreview(owner) }
+        }
+        LaunchedEffect(lifecycle,renderer) {
+            lifecycle.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (isActive) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { if (app.sessions.state.value.displayId != null) app.sessions.preview() }
+                    }
+                    delay(if (live) 1000 else 350)
+                }
             }
         }
     }

@@ -77,27 +77,71 @@ class DaiyuHandoffTest {
         settings.update { it.copy(fitViewer=false) }
         assertEquals(settings.flow.value.config,settings.configForViewer())
     }
-    @Test fun viewerCompatibilityTapWorksAfterResumeAndIsBlockedWhenPaused() {
-        val view = LiveDisplayView(RuntimeEnvironment.getApplication())
-        val bitmap = android.graphics.Bitmap.createBitmap(80,160,android.graphics.Bitmap.Config.ARGB_8888)
-        val operations = mutableListOf<BackendOperation>()
-        view.layout(0,0,80,160)
-        view.onManualDown = { "fixture" }
-        view.onCompatibilityInput = { operations += it }
-        fun tap() {
-            val now=android.os.SystemClock.uptimeMillis()
-            for (action in listOf(android.view.MotionEvent.ACTION_DOWN,android.view.MotionEvent.ACTION_UP)) {
-                val event=android.view.MotionEvent.obtain(now,now,action,40f,75f,0)
-                try { view.dispatchTouchEvent(event) } finally { event.recycle() }
-            }
-        }
+    private fun withPreview(block: (LiveDisplayView, List<BackendOperation>) -> Unit) {
+        val renderer = LiveDisplayView(RuntimeEnvironment.getApplication())
+        val frame = android.graphics.Bitmap.createBitmap(80,160,android.graphics.Bitmap.Config.ARGB_8888)
+        val delivered = mutableListOf<BackendOperation>()
+        renderer.layout(0,0,80,160)
+        renderer.onManualDown = { "fixture" }
+        renderer.onCompatibilityInput = { delivered += it }
         try {
-            view.setTarget("viewer",null,LiveGeometry(80,160,0),bitmap)
-            view.setResumed(true); tap(); assertEquals(1,operations.size)
-            view.setResumed(false); tap(); assertEquals(1,operations.size)
-            view.setResumed(true); tap(); assertEquals(2,operations.size)
-            assertTrue(operations.all { it is BackendOperation.Tap && it.x==40 && it.y==75 })
-        } finally { view.dispose(); bitmap.recycle() }
+            renderer.setTarget("viewer",null,LiveGeometry(80,160,0),frame)
+            block(renderer,delivered)
+        } finally { renderer.dispose(); frame.recycle() }
+    }
+    private fun touch(view: LiveDisplayView, action: Int, y: Float = 75f, down: Long = android.os.SystemClock.uptimeMillis()) {
+        val event=android.view.MotionEvent.obtain(down,android.os.SystemClock.uptimeMillis(),action,40f,y,0)
+        try { view.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+    private fun tapPreview(view: LiveDisplayView) {
+        val down=android.os.SystemClock.uptimeMillis()
+        touch(view,android.view.MotionEvent.ACTION_DOWN,down=down)
+        touch(view,android.view.MotionEvent.ACTION_UP,down=down)
+    }
+    @Test fun viewerLateCleanupCannotStopReplacementOrSwallowNextTap() = withPreview { view, delivered ->
+        val old = checkNotNull(view.beginPreview())
+        val current = checkNotNull(view.beginPreview())
+        view.endPreview(old)
+        tapPreview(view); assertEquals(1,delivered.size); assertTrue(delivered.single() is BackendOperation.Tap)
+        view.endPreview(current)
+        tapPreview(view); assertEquals(1,delivered.size)
+    }
+    @Test fun viewerSupersededStopDuringSwipeDoesNotCancelCurrentGesture() = withPreview { view, delivered ->
+        val old = checkNotNull(view.beginPreview())
+        val current = checkNotNull(view.beginPreview())
+        val down=android.os.SystemClock.uptimeMillis()
+        touch(view,android.view.MotionEvent.ACTION_DOWN,120f,down)
+        view.endPreview(old)
+        touch(view,android.view.MotionEvent.ACTION_MOVE,80f,down)
+        touch(view,android.view.MotionEvent.ACTION_UP,25f,down)
+        assertTrue(delivered.single() is BackendOperation.Swipe)
+        view.endPreview(current)
+    }
+    @Test fun viewerRealStopCancelsGestureAndDelayedDuplicateDoesNotStopRestart() = withPreview { view, delivered ->
+        val first = checkNotNull(view.beginPreview())
+        var cancelled = 0
+        view.onManualComplete = { cancelled++ }
+        touch(view,android.view.MotionEvent.ACTION_DOWN)
+        view.endPreview(first); assertEquals(1,cancelled)
+        val next = checkNotNull(view.beginPreview())
+        view.endPreview(first)
+        touch(view,android.view.MotionEvent.ACTION_UP); assertTrue(delivered.isEmpty())
+        tapPreview(view); assertEquals(1,delivered.size)
+        view.endPreview(next); view.endPreview(next)
+        tapPreview(view); assertEquals(1,delivered.size); assertEquals(1,cancelled)
+    }
+    @Test fun viewerDisposeInvalidatesOutstandingOwnersAndForbidsRestart() = withPreview { view, delivered ->
+        val first = checkNotNull(view.beginPreview())
+        val last = checkNotNull(view.beginPreview())
+        view.dispose(); view.endPreview(first); view.endPreview(last)
+        assertNull(view.beginPreview()); tapPreview(view); assertTrue(delivered.isEmpty())
+    }
+    @Test fun viewerCompatibilityTapWorksAfterResumeAndIsBlockedWhenPaused() = withPreview { view, operations ->
+        val first=checkNotNull(view.beginPreview()); tapPreview(view); assertEquals(1,operations.size)
+        view.endPreview(first); tapPreview(view); assertEquals(1,operations.size)
+        val next=checkNotNull(view.beginPreview()); tapPreview(view); assertEquals(2,operations.size)
+        assertTrue(operations.all { it is BackendOperation.Tap && it.x==40 && it.y==75 })
+        view.endPreview(next)
     }
     @Test fun viewerLiveRebindDoesNotPermanentlyBlockAnAlreadyLiveRenderer() {
         val view = LiveDisplayView(RuntimeEnvironment.getApplication())
@@ -107,14 +151,17 @@ class DaiyuHandoffTest {
         val publish = type.getDeclaredMethod("setLive",Boolean::class.javaPrimitiveType).apply { isAccessible = true }
         try {
             view.setTarget("viewer",channel,LiveGeometry(80,160,0),null)
-            field("ready").setBoolean(view,true); field("resumed").setBoolean(view,true)
+            val old=checkNotNull(view.beginPreview())
+            field("ready").setBoolean(view,true)
             publish.invoke(view,true)
             val gate=field("inputGate").get(view) as ViewerInputGate
             assertTrue(gate.accepts(android.os.SystemClock.uptimeMillis()))
             gate.block(); assertFalse(gate.accepts(android.os.SystemClock.uptimeMillis()))
             publish.invoke(view,true)
             assertTrue(gate.accepts(android.os.SystemClock.uptimeMillis()))
-            view.setResumed(false); assertFalse(gate.accepts(android.os.SystemClock.uptimeMillis()))
+            val current=checkNotNull(view.beginPreview())
+            view.endPreview(old); assertTrue(gate.accepts(android.os.SystemClock.uptimeMillis()))
+            view.endPreview(current); assertFalse(gate.accepts(android.os.SystemClock.uptimeMillis()))
         } finally { view.dispose() }
     }
 

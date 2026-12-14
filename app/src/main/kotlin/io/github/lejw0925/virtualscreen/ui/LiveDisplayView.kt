@@ -82,13 +82,25 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
         fallback.invalidate()
         if (!isLive) syncInputGate()
     }
-    // Diagnostic only: detect a cancelled effect stopping a renderer already rebound to a new effect.
-    private var previewTrace: Any? = null
-    fun beginPreviewTrace(): Any = Any().also { previewTrace = it }
-    fun tracePreviewEnd(trace: Any) {
-        ViewerTouchLog.note(if (previewTrace === trace) "preview_ended" else "preview_superseded_end")
+    // UI thread only. A late stop belongs to its own start, not to the view's current owner.
+    class PreviewOwner
+    private var previewOwner: PreviewOwner? = null
+    fun beginPreview(): PreviewOwner? {
+        if (disposed) return null
+        val owner = PreviewOwner()
+        previewOwner = owner
+        setResumed(true)
+        return owner
     }
-    fun setResumed(value: Boolean) {
+    fun endPreview(owner: PreviewOwner) {
+        if (previewOwner !== owner) {
+            ViewerTouchLog.note("preview_stale_stop_ignored")
+            return
+        }
+        previewOwner = null
+        setResumed(false)
+    }
+    private fun setResumed(value: Boolean) {
         if (value == resumed) return
         ViewerTouchLog.note(if (value) "renderer_started" else "renderer_stopped")
         resumed=value
@@ -220,7 +232,14 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
     }
     private fun submit(block: () -> Unit): Boolean = try { worker.execute(block); true } catch(e: java.util.concurrent.RejectedExecutionException) { if(!disposed) post { onError("INPUT_STREAM_BACKPRESSURE") }; false }
     override fun performClick(): Boolean { super.performClick(); return true }
-    fun dispose() { if(disposed) return; cancelGesture(); detach(); disposed=true; bitmap=null; worker.shutdown() }
+    fun dispose() {
+        if (disposed) return
+        previewOwner = null
+        resumed = false
+        cancelGesture(); detach()
+        disposed = true; bitmap = null
+        worker.shutdown()
+    }
     override fun onDetachedFromWindow() {
         // Android detaches AndroidView instances during task/PiP transitions. Keep the
         // worker and target alive so the same view can attach again on the next frame.
