@@ -1,6 +1,9 @@
 package io.github.lejw0925.virtualscreen
 
 import android.app.Application
+import io.github.lejw0925.virtualscreen.ui.LiveDisplayView
+import io.github.lejw0925.virtualscreen.ui.ViewerInputGate
+import io.github.lejw0925.virtualscreen.ui.immersiveViewer
 import io.github.lejw0925.virtualscreen.backend.*
 import io.github.lejw0925.virtualscreen.core.*
 import io.github.lejw0925.virtualscreen.mcp.McpToolRegistry
@@ -15,6 +18,74 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class) @Config(sdk=[34],application=Application::class)
 class DaiyuHandoffTest {
+    @Test fun viewerImmersiveOnlyForActiveFullScreenDisplay() {
+        assertTrue(immersiveViewer(true,false,false,false))
+        assertFalse(immersiveViewer(false,false,false,false))
+        assertFalse(immersiveViewer(true,true,false,false))
+        assertFalse(immersiveViewer(true,false,true,false))
+        assertFalse(immersiveViewer(true,false,false,true))
+    }
+    @Test fun viewerReattachReopensInputWithoutAcceptingOldDownEvents() {
+        val gate = ViewerInputGate()
+        assertFalse(gate.accepts(1))
+        gate.update(true,10); assertTrue(gate.accepts(10))
+        gate.block(); assertFalse(gate.accepts(110))
+        gate.update(true,120); assertFalse(gate.accepts(119)); assertTrue(gate.accepts(120))
+        gate.update(true,130); assertTrue(gate.accepts(125))
+        gate.update(false,140); assertFalse(gate.accepts(150))
+    }
+    @Test fun viewerUsesAllPixelsAndMapsBothCorners() {
+        val settings = AppSettings(RuntimeEnvironment.getApplication())
+        settings.setViewerSize(1216,2640)
+        val display = settings.configForViewer()
+        assertEquals(1216,display.width); assertEquals(2640,display.height)
+        val viewport = checkNotNull(VirtualScreenViewport.fit(1216,2640,display.width,display.height))
+        assertEquals(VirtualScreenViewport.Point(0,0),viewport.toDisplay(0f,0f))
+        assertEquals(VirtualScreenViewport.Point(1215,2639),viewport.toDisplay(1215f,2639f))
+        settings.update { it.copy(fitViewer=false) }
+        assertEquals(settings.flow.value.config,settings.configForViewer())
+    }
+    @Test fun viewerCompatibilityTapWorksAfterResumeAndIsBlockedWhenPaused() {
+        val view = LiveDisplayView(RuntimeEnvironment.getApplication())
+        val bitmap = android.graphics.Bitmap.createBitmap(80,160,android.graphics.Bitmap.Config.ARGB_8888)
+        val operations = mutableListOf<BackendOperation>()
+        view.layout(0,0,80,160)
+        view.onManualDown = { "fixture" }
+        view.onCompatibilityInput = { operations += it }
+        fun tap() {
+            val now=android.os.SystemClock.uptimeMillis()
+            for (action in listOf(android.view.MotionEvent.ACTION_DOWN,android.view.MotionEvent.ACTION_UP)) {
+                val event=android.view.MotionEvent.obtain(now,now,action,40f,75f,0)
+                try { view.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+        }
+        try {
+            view.setTarget("viewer",null,LiveGeometry(80,160,0),bitmap)
+            view.setResumed(true); tap(); assertEquals(1,operations.size)
+            view.setResumed(false); tap(); assertEquals(1,operations.size)
+            view.setResumed(true); tap(); assertEquals(2,operations.size)
+            assertTrue(operations.all { it is BackendOperation.Tap && it.x==40 && it.y==75 })
+        } finally { view.dispose(); bitmap.recycle() }
+    }
+    @Test fun viewerLiveRebindDoesNotPermanentlyBlockAnAlreadyLiveRenderer() {
+        val view = LiveDisplayView(RuntimeEnvironment.getApplication())
+        val channel = LiveDisplayChannel("test", android.os.Binder())
+        val type = LiveDisplayView::class.java
+        fun field(name:String) = type.getDeclaredField(name).apply { isAccessible = true }
+        val publish = type.getDeclaredMethod("setLive",Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+        try {
+            view.setTarget("viewer",channel,LiveGeometry(80,160,0),null)
+            field("ready").setBoolean(view,true); field("resumed").setBoolean(view,true)
+            publish.invoke(view,true)
+            val gate=field("inputGate").get(view) as ViewerInputGate
+            assertTrue(gate.accepts(android.os.SystemClock.uptimeMillis()))
+            gate.block(); assertFalse(gate.accepts(android.os.SystemClock.uptimeMillis()))
+            publish.invoke(view,true)
+            assertTrue(gate.accepts(android.os.SystemClock.uptimeMillis()))
+            view.setResumed(false); assertFalse(gate.accepts(android.os.SystemClock.uptimeMillis()))
+        } finally { view.dispose() }
+    }
+
     private val root = FakeBackend(BackendKind.ROOT)
     private val manager = VirtualScreenSessionManager(RuntimeEnvironment.getApplication(), root, FakeBackend(BackendKind.SHIZUKU))
     private val lease = (manager.acquireLease("agent") as LeaseDecision.Granted).lease

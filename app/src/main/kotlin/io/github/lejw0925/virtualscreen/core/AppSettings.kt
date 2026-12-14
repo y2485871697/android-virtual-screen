@@ -1,7 +1,6 @@
 package io.github.lejw0925.virtualscreen.core
 
 import android.content.Context
-import android.view.WindowInsets
 import android.view.WindowManager
 import kotlin.math.roundToInt
 import io.github.lejw0925.virtualscreen.backend.BackendKind
@@ -36,8 +35,8 @@ class AppSettings(private val context: Context) {
         if(!s.fitViewer) return s.config
         val size=if(width>0 && height>0) width to height else runCatching {
             val metrics=context.getSystemService(WindowManager::class.java).maximumWindowMetrics
-            val insets=metrics.windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout())
-            (metrics.bounds.width()-insets.left-insets.right) to (metrics.bounds.height()-insets.top-insets.bottom)
+            // Full-screen viewer draws behind system bars and the cutout.
+            metrics.bounds.width() to metrics.bounds.height()
         }.getOrElse { return s.config }
         return if(s.matchHostDensity) hostDisplayConfig(s.config,size.first,size.second,context.resources.configuration.densityDpi)
             else fitDisplayConfig(s.config,size.first,size.second)

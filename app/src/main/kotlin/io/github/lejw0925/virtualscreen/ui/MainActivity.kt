@@ -104,6 +104,23 @@ open class MainActivity : ComponentActivity() {
     private var remotePreview = false
     private var launchingPreview by mutableStateOf(false)
     private var approvalTarget by mutableStateOf<ApprovalTarget?>(null)
+    private fun syncViewerBars() {
+        if (pip || isInPictureInPictureMode || isFinishing || isDestroyed) return
+        val immersive = immersiveViewer(app.sessions.state.value.displayId != null, pip,
+            approvalTarget != null, launchingPreview || passiveHost || previewDismissed)
+        WindowCompat.getInsetsController(window,window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (immersive) hide(WindowInsetsCompat.Type.systemBars()) else {
+                show(WindowInsetsCompat.Type.statusBars())
+                hide(WindowInsetsCompat.Type.navigationBars())
+            }
+        }
+    }
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && !pip && approvalTarget == null &&
+            app.sessions.state.value.displayId != null) ViewerTouchLog.note("window_down")
+        return super.dispatchTouchEvent(event)
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         prepareWindowTheme(app)
         super.onCreate(savedInstanceState); enableEdgeToEdge()
@@ -116,9 +133,7 @@ open class MainActivity : ComponentActivity() {
         if(launchingPreview) window.decorView.alpha=0f
         if(BuildConfig.DEBUG && intent.getBooleanExtra("device_test",false)) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.attributes=window.attributes.apply { preferredRefreshRate=120f }
-        WindowCompat.getInsetsController(window,window.decorView).apply {
-            show(WindowInsetsCompat.Type.statusBars()); hide(WindowInsetsCompat.Type.navigationBars()); systemBarsBehavior=WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        }
+        syncViewerBars()
         setContent { VirtualScreenTheme(app, accessibilityFeedback = !pip && !launchingPreview) {
             val guideDone by app.settings.guideCompleted.collectAsState()
             val approval = approvalTarget
@@ -140,6 +155,7 @@ open class MainActivity : ComponentActivity() {
         lifecycleScope.launch { app.sessions.state.map { Triple(it.displayId,it.frame?.width,it.frame?.height) }.distinctUntilChanged().collect { geometry ->
             if(geometry.first==null) { dismissal.reset(); passiveHost=false; endPhoneSession() }
             else if(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && hasWindowFocus()) beginPhoneSession()
+            syncViewerBars()
             if(geometry.first==null && (this@MainActivity is ViewerActivity || pip)) finish()
             else setPictureInPictureParams(pipParams())
         } }
@@ -172,7 +188,7 @@ open class MainActivity : ComponentActivity() {
             if(this !is ViewerActivity) ViewerActivity.dismissPreview()
             beginPhoneSession()
         }
-        WindowCompat.getInsetsController(window,window.decorView).apply { show(WindowInsetsCompat.Type.statusBars()); hide(WindowInsetsCompat.Type.navigationBars()) }
+        syncViewerBars()
         setPictureInPictureParams(pipParams())
     }
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean,newConfig: android.content.res.Configuration) {
@@ -194,6 +210,7 @@ open class MainActivity : ComponentActivity() {
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) syncViewerBars()
         if(hasFocus && !isInPictureInPictureMode && !launchingPreview && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && app.sessions.state.value.displayId!=null) {
             dismissal.reset() // Full-screen focus confirms an expansion, not a dismissal.
             beginPhoneSession()
@@ -284,6 +301,7 @@ open class MainActivity : ComponentActivity() {
     private fun revealPreviewWindow() {
         launchingPreview=false
         window.decorView.alpha=1f
+        syncViewerBars()
     }
     private fun openSettings(page: String = "HOME") {
         openingSettings = true
@@ -377,7 +395,6 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
     val toggleMcp=rememberMcpToggle(app,notifications)
     var view by remember { mutableStateOf<LiveDisplayView?>(null) }; var live by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }; var chooseApp by remember { mutableStateOf(false) }; var keyboard by remember { mutableStateOf(false) }
-    var viewerSize by remember { mutableStateOf(IntSize.Zero) }
     var error by remember { mutableStateOf<String?>(null) }; var busy by remember { mutableStateOf(false) }; var applications by remember { mutableStateOf(emptyList<DiscoveredApplication>()) }
     val task: (suspend () -> Unit) -> Unit={ block -> scope.launch { busy=true; try { withContext(Dispatchers.IO) { app.runtimeWork { app.awaitShutdown(); block() } } } catch(c: CancellationException) { throw c } catch(e: Exception) { error=e.code() } finally { busy=false } } }
     fun localInput(op: BackendOperation) { task { app.sessions.phoneTakeover(); phoneInput(app,op) } }
@@ -395,10 +412,11 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
         }
     }
     LaunchedEffect(lifecycle,view) {
+        val renderer = view ?: return@LaunchedEffect
         lifecycle.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            view?.setResumed(true)
+            renderer.setResumed(true)
             try { while(isActive) { withContext(Dispatchers.IO) { runCatching { if(app.sessions.state.value.displayId!=null) app.sessions.preview() } }; delay(if(live) 1000 else 350) } }
-            finally { view?.setResumed(false) }
+            finally { renderer.setResumed(false) }
         }
     }
     BackHandler(state.displayId!=null || expanded || keyboard) {
@@ -407,11 +425,14 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
     val imeVisible=WindowInsets.ime.getBottom(LocalDensity.current)>0
     val background=if(state.displayId!=null) Color.Black else MaterialTheme.colorScheme.background
     WindowAppearance(background)
-    Box(Modifier.fillMaxSize().background(background).windowInsetsPadding(if(pip) WindowInsets(0,0,0,0) else WindowInsets.statusBars.union(WindowInsets.displayCutout)).onSizeChanged { if(!pip && !imeVisible) { viewerSize=it; app.settings.setViewerSize(it.width,it.height) } }) {
+    Box(Modifier.fillMaxSize().background(background).onSizeChanged {
+        if (!pip && !imeVisible && !app.sessions.startingPreview()) app.settings.setViewerSize(it.width,it.height)
+    }.windowInsetsPadding(if (pip || state.displayId != null) WindowInsets(0,0,0,0)
+        else WindowInsets.statusBars.union(WindowInsets.displayCutout))) {
         if(state.displayId!=null) AndroidView(factory={ context -> LiveDisplayView(context).also { view=it } },modifier=Modifier.fillMaxSize(),onRelease={ renderer -> renderer.dispose(); if(view===renderer) view=null },update={ renderer ->
             renderer.onLiveChanged={ live=it }
             renderer.onManualDown={
-                if(pip || state.errorCode == "NO_RUNNING_APP") null
+                if(pip || state.errorCode == "NO_RUNNING_APP" || state.errorCode == "APP_MOVED_TO_PHONE") null
                 else { error=null; app.sessions.beginPhoneGesture().token }
             }
             renderer.onManualComplete={ token -> app.sessions.finishPhoneControl(token) }
@@ -535,7 +556,7 @@ internal suspend fun phoneInput(app: VirtualScreenApplication,operation: Backend
         val controlWidth=if(pip) targetControlWidth else animatedControlWidth
         val cw=with(density) { controlWidth.toPx() }
         val ch=if(pip) with(density) { 32.dp.toPx() } else measured.height.takeIf { it>0 }?.toFloat() ?: with(density) { 70.dp.toPx() }
-        val top=with(density) { 12.dp.toPx() }
+        val top=(if (pip) 0 else WindowInsets.displayCutout.getTop(density)) + with(density) { 12.dp.toPx() }
         val bottom=maxOf(WindowInsets.displayCutout.getBottom(density),WindowInsets.navigationBarsIgnoringVisibility.getBottom(density))+with(density) { (if(pip) 10.dp else 12.dp).toPx() }
         val maxY=(h-bottom-ch).coerceAtLeast(top); val x=if(pip) ((w-cw)/2f).coerceAtLeast(0f) else if(right) (w-cw).coerceAtLeast(0f) else 0f
         val y=if(pip) maxY else (h*fraction).coerceIn(top,maxY)

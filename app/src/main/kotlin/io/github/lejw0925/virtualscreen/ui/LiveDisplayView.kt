@@ -52,7 +52,8 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
     private var ready=false
     private var resumed=false
     private var disposed=false
-    private var inputReadyAt=Long.MAX_VALUE
+    private val inputGate = ViewerInputGate()
+    private var requestedGeometry: LiveGeometry? = null
     var isLive=false; private set
     var onLiveChanged: (Boolean) -> Unit = {}
     var onManualDown: () -> String? = { null }
@@ -71,11 +72,13 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
     init { setBackgroundColor(Color.BLACK); addView(live,LayoutParams(-1,-1)); addView(fallback,LayoutParams(-1,-1)) }
     fun setTarget(id: String?,channel: LiveDisplayChannel?,nextGeometry: LiveGeometry,frame: Bitmap?) {
         bitmap=frame
-        if(sessionId != id || target !== channel || geometry != nextGeometry) {
-            cancelGesture(); sessionId=id; target=channel; geometry=nextGeometry; inputReadyAt=Long.MAX_VALUE; attach()
+        // Compare preview geometry with preview geometry, not with the mirror's authoritative size.
+        if(sessionId != id || target !== channel || requestedGeometry != nextGeometry) {
+            cancelGesture(); sessionId=id; target=channel; requestedGeometry=nextGeometry
+            geometry=nextGeometry; inputGate.block(); attach()
         }
         fallback.invalidate()
-        if(frame != null && !isLive && resumed) inputReadyAt=SystemClock.uptimeMillis()
+        if (!isLive) syncInputGate()
     }
     fun setResumed(value: Boolean) { if(value != resumed) { resumed=value; if(value) attach() else { cancelGesture(); detach() } } }
     override fun surfaceCreated(holder: SurfaceHolder) { ready=true; attach() }
@@ -85,6 +88,8 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
     private fun attach() {
         val channel=target; val parentSurface=if(ready) live.surfaceControl else null
         if(disposed || !resumed || channel == null || parentSurface?.isValid != true || width<=0 || height<=0) { detach(); return }
+        cancelGesture()
+        inputGate.block()
         val generation=epoch.incrementAndGet(); val w=width; val h=height
         submit {
             if(epoch.get()!=generation) return@submit
@@ -112,20 +117,33 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
         epoch.incrementAndGet(); removeCallbacks(retryAttach); attachAttempt=0; setLive(false)
         if(!disposed) submit { attached?.let { runCatching { it.detach(viewer) } }; attached=null }
     }
+    private fun syncInputGate() {
+        inputGate.update(resumed && !disposed && sessionId != null &&
+            (if (isLive) ready && target != null else bitmap != null), SystemClock.uptimeMillis())
+    }
     private fun setLive(value: Boolean) {
-        if(isLive==value) return
-        cancelGesture(); isLive=value; fallback.visibility=if(value) GONE else VISIBLE
-        inputReadyAt=if(resumed && (value || bitmap!=null)) SystemClock.uptimeMillis() else Long.MAX_VALUE
-        onLiveChanged(value)
+        val changed = isLive != value
+        if (changed) {
+            cancelGesture(); isLive=value; fallback.visibility=if(value) GONE else VISIBLE
+        }
+        if (!value) requestedGeometry?.let { geometry = it }
+        // Reattach can succeed with isLive still true. Always reopen the gate after validation.
+        syncInputGate()
+        if (changed) onLiveChanged(value)
     }
     @SuppressLint("ClickableViewAccessibility") override fun onInterceptTouchEvent(event: MotionEvent)=true
     @SuppressLint("ClickableViewAccessibility") override fun onTouchEvent(event: MotionEvent): Boolean {
-        if(!resumed || sessionId==null) return false
+        if(!resumed || sessionId==null || disposed) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) ViewerTouchLog.note("inactive")
+            return false
+        }
         val viewport=VirtualScreenViewport.fit(width,height,geometry.width,geometry.height) ?: return false
         if(event.actionMasked==MotionEvent.ACTION_DOWN) {
             cancelGesture()
-            if(event.downTime<inputReadyAt || viewport.toDisplay(event.x,event.y)==null) return true
-            phoneToken=onManualDown() ?: return true
+            if(!inputGate.accepts(event.downTime)) { ViewerTouchLog.note("not_ready"); return true }
+            if(viewport.toDisplay(event.x,event.y)==null) { ViewerTouchLog.note("outside"); return true }
+            phoneToken=onManualDown() ?: run { ViewerTouchLog.note("not_owner"); return true }
+            ViewerTouchLog.note(if(isLive) "live_down" else "compat_down")
             active=true; gesture=gestures.incrementAndGet(); gestureGeometry=geometry; gestureChannel=target; downAt=event.downTime; points.clear()
             parent?.requestDisallowInterceptTouchEvent(true)
         }
@@ -138,9 +156,10 @@ internal class LiveDisplayView(context: Context) : FrameLayout(context),SurfaceH
             if(!submit { try {
                 if(epoch.get()==generation) {
                     channel.motion(viewer,g,id,mapped)
-                    if(finished) channel.settle(viewer,id)
-                }
+                    if(finished) { channel.settle(viewer,id); ViewerTouchLog.note("settled") }
+                } else if (finished) ViewerTouchLog.note("surface_changed")
             } catch(e: Exception) {
+                ViewerTouchLog.note("stream_failed")
                 (context.applicationContext as? VirtualScreenApplication)?.activityLog?.failure("manual_input", e)
                 post {
                     // A delayed failure from the preceding gesture must not cancel the next tap.
