@@ -283,12 +283,12 @@ class ScreenAccessibilityServiceTest {
         assertTrue(enabled)
         assertEquals(listOf(1,0,1,0,1,0,1,0,1,0,1,0), slots)
         assertTrue(report, report.contains("cold=path_repeated cold_reads=6 cold_checked=6 cold_diff=0"))
-        assertTrue(report, report.contains("closes=true hit_shape=true paired=path_repeated paired_reads=6"))
+        assertTrue(report, report.contains("closes=true hit_shape=true live=path_repeated live_reads=6"))
         assertTrue(report, report.contains("restore=ok"))
         assertFalse(report.contains("private-"))
     }
 
-    @Test fun pairedUsesOriginalDuplicateWithCacheOffAfterSuccessfulRootReplay() = ring(3) { probe,nodes ->
+    @Test fun liveClassifiesDifferentLeafAfterSuccessfulRootReplay() = ring(3) { probe,nodes ->
         var enabled = true
         var reads = 0
         val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
@@ -298,7 +298,7 @@ class ScreenAccessibilityServiceTest {
         }
         assertTrue(enabled); assertEquals(4, reads)
         assertTrue(report, report.contains("cold=path_repeated"))
-        assertTrue(report, report.contains("paired=diverged paired_reads=1 paired_checked=1 paired_diff=1"))
+        assertTrue(report, report.contains("live=branch live_reads=1 live_checked=1 live_diff=1"))
     }
 
     @Test fun coldCanDisproveClosingEdgeWithoutPublishingTheReplacement() = ring(3) { probe,nodes ->
@@ -311,6 +311,7 @@ class ScreenAccessibilityServiceTest {
         assertTrue(enabled)
         assertTrue(report, report.contains("cold=diverged cold_reads=3 cold_checked=3 cold_diff=3"))
         assertTrue(report, report.contains("closes=false"))
+        assertEquals(3, reads); assertTrue(report, report.contains("live=skipped"))
         assertFalse(report.contains("private-"))
     }
 
@@ -376,6 +377,140 @@ class ScreenAccessibilityServiceTest {
             { blocked = true }) { error("private-read") }
         assertTrue(blocked)
         assertEquals("cold=unavailable restore=failed", result)
+    }
+
+    @Test fun liveStartsAtExactClosingObjectAndCountsOnlyVisibleControls() = ring(6) { probe,nodes ->
+        var enabled = true
+        var reads = 0
+        var hit: AccessibilityNodeInfo? = null
+        val branch = inWindow()
+        val leaf = inWindow().apply { isVisibleToUser = true; isClickable = true }
+        (Shadow.extract(branch) as ShadowAccessibilityNodeInfo).addChild(leaf)
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+            assertFalse(enabled)
+            when (++reads) {
+                6 -> n.getChild(i).also { hit = it }
+                7 -> { assertTrue(n === hit); assertEquals(1, i); branch }
+                8 -> { assertTrue(n === branch); assertEquals(0, i); leaf }
+                else -> n.getChild(i)
+            }
+        }
+        assertTrue(enabled); assertEquals(8, reads)
+        assertTrue(report, report.contains("live=branch live_reads=2 live_checked=1 live_diff=1"))
+        assertTrue(report, report.contains("new_nodes=2")); assertTrue(report, report.contains("new_controls=1 new_leaves=1 new_depth=2"))
+        assertFalse(report.contains("private-")); assertFalse(report.contains("paired="))
+    }
+
+    @Test fun liveDoesNotFollowAnEarlierAncestorOrCountItAsNovel() = ring(4) { probe,nodes ->
+        var enabled = true
+        var calls = 0
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+            if (++calls == 5) AccessibilityNodeInfo.obtain(nodes[2]) else n.getChild(i)
+        }
+        assertTrue(enabled); assertEquals(5, calls)
+        assertTrue(report, report.contains("live=ancestor")); assertTrue(report, report.contains("new_nodes=0"))
+        assertTrue(report, report.contains("rejoined=1"))
+    }
+
+    @Test fun liveRejectsForeignWindowAndPackageWithoutExaminingDescendants() = ring(2) { probe,nodes ->
+        for (other in listOf(inWindow(12), inWindow().apply { packageName = "private-other" })) {
+            var enabled = true
+            var calls = 0
+            val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+                { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+                if (++calls == 3) other else n.getChild(i)
+            }
+            assertTrue(enabled); assertEquals(3, calls)
+            assertTrue(report, report.contains("live=scope_changed")); assertTrue(report, report.contains("new_nodes=0"))
+            assertFalse(report.contains("private-"))
+        }
+    }
+
+    @Test fun liveSharesTheColdClockAndRestoresAfterCancellation() = ring(2) { probe,nodes ->
+        for (cancel in listOf(false,true)) {
+            var enabled = true
+            var clock = 0L
+            var calls = 0
+            val result = runCatching {
+                probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+                    { AccessibilityNodeInfo.obtain(nodes.first()) }, { clock }) { n,i ->
+                    if (++calls == 1) clock = CyclePathProbe.BUDGET_MS - 1
+                    if (calls == 3) {
+                        if (cancel) throw kotlinx.coroutines.CancellationException("cancel")
+                        clock++
+                    }
+                    n.getChild(i)
+                }
+            }
+            assertTrue(enabled); assertEquals(3, calls)
+            if (cancel) assertTrue(result.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            else assertTrue(result.getOrThrow().contains("live=budget live_reads=1 live_checked=0"))
+        }
+    }
+
+    @Test fun liveBoundsBreadthAndTotalReadsOnNovelFanout() = ring(2) { probe,nodes ->
+        var enabled = true
+        var reads = 0
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+            if (++reads <= 2) n.getChild(i) else {
+                assertTrue(i in 0..2)
+                val fresh = inWindow()
+                repeat(5) { (Shadow.extract(fresh) as ShadowAccessibilityNodeInfo).addChild(inWindow()) }
+                fresh
+            }
+        }
+        assertTrue(enabled); assertEquals(2 + CyclePathProbe.MAX_READS, reads)
+        assertTrue(report, report.contains("live=sample_limit live_reads=8")); assertTrue(report, report.contains("new_nodes=8"))
+    }
+
+    @Test fun liveStopsAfterFourLevelsOfNovelNodes() = ring(2) { probe,nodes ->
+        var enabled = true
+        var calls = 0
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+            if (++calls <= 2) n.getChild(i) else inWindow().also {
+                (Shadow.extract(it) as ShadowAccessibilityNodeInfo).addChild(inWindow())
+            }
+        }
+        assertTrue(enabled); assertEquals(6, calls)
+        assertTrue(report, report.contains("live=sample_limit")); assertTrue(report, report.contains("new_depth=4"))
+    }
+
+    @Test fun liveDeduplicatesNewChildrenAndStopsAtBackEdges() = ring(3) { probe,nodes ->
+        val branch = inWindow()
+        val parent = Shadow.extract(branch) as ShadowAccessibilityNodeInfo
+        repeat(3) { parent.addChild(inWindow()) }
+        val leaf = inWindow()
+        var enabled = true
+        var calls = 0
+        val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+            { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+            when (++calls) {
+                4 -> branch
+                5, 6 -> AccessibilityNodeInfo.obtain(leaf)
+                7 -> AccessibilityNodeInfo.obtain(nodes.first())
+                else -> n.getChild(i)
+            }
+        }
+        assertTrue(enabled); assertEquals(7, calls)
+        assertTrue(report, report.contains("new_nodes=2")); assertTrue(report, report.contains("rejoined=2"))
+    }
+
+    @Test fun liveRedactsReadFailuresAndStopsOnMissingChildren() = ring(2) { probe,nodes ->
+        for (failure in listOf(true,false)) {
+            var enabled = true
+            var calls = 0
+            val report = probe.cold({ nodes[it] }, { true }, { enabled }, { enabled = it; true }, {},
+                { AccessibilityNodeInfo.obtain(nodes.first()) }, { 0L }) { n,i ->
+                if (++calls <= 2) n.getChild(i) else if (failure) error("private-read") else null
+            }
+            assertTrue(enabled); assertEquals(3, calls)
+            assertTrue(report, report.contains(if (failure) "live=unavailable" else "live=missing_child"))
+            assertFalse(report.contains("private-"))
+        }
     }
 
     private fun node(text: String, packageName: String): AccessibilityNodeInfo =
