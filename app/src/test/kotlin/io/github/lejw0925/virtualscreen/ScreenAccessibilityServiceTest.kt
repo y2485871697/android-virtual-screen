@@ -6,6 +6,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import io.github.lejw0925.virtualscreen.core.ScreenAccessibilityService
 import io.github.lejw0925.virtualscreen.core.NodeCycleEvidence
+import io.github.lejw0925.virtualscreen.core.CyclePathProbe
 import org.robolectric.shadows.ShadowLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -131,6 +132,7 @@ class ScreenAccessibilityServiceTest {
         val report = ShadowLog.getLogsForTag("DaiyuScreenCycle").last().msg
         assertTrue(report, report.contains("hits=1 sampled=1 collected=2"))
         assertTrue(report, report.contains("depth=3 parent=1 slot=0 target=0 target_depth=1 back=2 edge=parent"))
+        assertTrue(report, report.contains("probe="))
         assertFalse(report.contains("fixture"))
         service.onDestroy()
     }
@@ -183,6 +185,89 @@ class ScreenAccessibilityServiceTest {
         assertFalse(result.truncated); assertEquals(4,result.nodes.size)
         assertEquals(before,ShadowLog.getLogsForTag("DaiyuScreenCycle").size)
         service.onDestroy()
+    }
+
+    private fun inWindow(id: Int = 11): AccessibilityNodeInfo {
+        val value = node("private-text", "private-package")
+        val window = window(id, 7, AccessibilityWindowInfo.TYPE_APPLICATION, 1, null)
+        (Shadow.extract(value) as ShadowAccessibilityNodeInfo).setAccessibilityWindowInfo(window)
+        value.className = "private-class"
+        value.viewIdResourceName = "private-resource"
+        return value
+    }
+
+    // Robolectric implements the one-argument getChild; production uses the non-prefetch overload.
+    private fun ring(size: Int, test: (CyclePathProbe, List<AccessibilityNodeInfo>) -> Unit) {
+        val nodes = List(size) { inWindow() }
+        val slots = IntArray(size)
+        for (i in nodes.indices) {
+            val parent = Shadow.extract(nodes[i]) as ShadowAccessibilityNodeInfo
+            if (i % 2 == 0) parent.addChild(inWindow())
+            slots[(i+1) % size] = nodes[i].childCount
+            parent.addChild(nodes[(i+1) % size])
+        }
+        val probe = checkNotNull(CyclePathProbe.capture(LinkedHashSet(nodes), IntArray(size) { it },
+            slots, nodes.first(), slots.first(), 11))
+        probe.use { test(it,nodes) }
+    }
+
+    @Test fun probeChecksSixOriginalSlotsIncludingTheClosingEdge() = ring(6) { probe,nodes ->
+        val seen = mutableListOf<Int>()
+        val result = probe.compare({ nodes[it] }, { true }, { 0L }) { item,slot ->
+            seen += slot; item.getChild(slot)
+        }
+        assertEquals(listOf(1,0,1,0,1,0),seen)
+        assertTrue(result,result.contains("probe=path_repeated anchor=0 len=6 reads=6 checked=6"))
+        assertTrue(result,result.contains("id_mask=63 shape_mask=63 rect_mask=63"))
+        assertFalse(result.contains("private-"))
+    }
+
+    @Test fun probeDetectsIdentityAndStructureDifferencesWithoutExposingContents() = ring(6) { probe,nodes ->
+        val result = probe.compare({ nodes[it] }, { true }, { 0L }) { _,_ -> inWindow().apply {
+            className = "private-different"; uniqueId = "private-uid"; isScrollable = true
+        } }
+        assertTrue(result,result.contains("probe=diverged")); assertTrue(result,result.contains("first_diff=1"))
+        assertTrue(result,result.contains("reads=1 checked=1 id_mask=0 shape_mask=0"))
+        assertFalse(result.contains("private-"))
+    }
+
+    @Test fun probeDoesNotTreatGeometryAloneAsDifferentIdentity() = ring(2) { probe,nodes ->
+        val result = probe.compare({ nodes[it] }, { true }, { 0L }) { item,slot ->
+            item.getChild(slot)?.apply { setBoundsInScreen(Rect(12,15,3456,7890)) }
+        }
+        assertTrue(result,result.contains("probe=path_repeated"))
+        assertTrue(result,result.contains("id_mask=3 shape_mask=3 rect_mask=0"))
+        assertFalse(result.contains("3456"))
+    }
+
+    @Test fun probeNeverReadsPastEightEdgesOrClaimsPartialPathIsComplete() = ring(10) { probe,nodes ->
+        var reads = 0
+        val result = probe.compare({ nodes[it] }, { true }, { 0L }) { item,slot -> reads++; item.getChild(slot) }
+        assertEquals(8, reads); assertTrue(result,result.contains("probe=prefix_only"))
+    }
+
+    @Test fun probeStopsAtForeignWindowMissingChildAndBudgetWithoutFurtherReads() = ring(6) { probe,nodes ->
+        var reads = 0
+        val foreign = probe.compare({ nodes[it] }, { true }, { 0L }) { _,_ -> reads++; inWindow(12) }
+        assertTrue(foreign,foreign.contains("probe=window_changed")); assertEquals(1,reads)
+        val missing = probe.compare({ nodes[it] }, { true }, { 0L }) { _,_ -> reads++; null }
+        assertTrue(missing,missing.contains("probe=missing_child")); assertEquals(2,reads)
+        val denied = probe.compare({ nodes[it] }, { false }, { 0L }) { _,_ -> reads++; null }
+        assertTrue(denied,denied.contains("probe=budget")); assertEquals(2,reads)
+        var clock = 0L
+        val late = probe.compare({ nodes[it] }, { true }, { clock }) { item,slot ->
+            clock += CyclePathProbe.BUDGET_MS; reads++; item.getChild(slot)
+        }
+        assertTrue(late,late.contains("probe=budget")); assertEquals(3,reads)
+    }
+
+    @Test fun probePreservesCancellationAndRedactsFailures() = ring(3) { probe,nodes ->
+        val failure = probe.compare({ nodes[it] }, { true }, { 0L }) { _,_ -> error("private-failure") }
+        assertTrue(failure.contains("probe=unavailable")); assertFalse(failure.contains("private-"))
+        val cancellation = runCatching {
+            probe.compare({ nodes[it] }, { throw kotlinx.coroutines.CancellationException("stop") })
+        }.exceptionOrNull()
+        assertTrue(cancellation is kotlinx.coroutines.CancellationException)
     }
 
     private fun node(text: String, packageName: String): AccessibilityNodeInfo =

@@ -60,6 +60,8 @@ class ScreenAccessibilityService : AccessibilityService() {
         val result = mutableListOf<NodeInfo>()
         val truncationReasons = LinkedHashSet<String>()
         var complete = false
+        var probe: CyclePathProbe? = null
+        var sampled = false
         try {
             for (window in windows) {
                 job.ensureActive()
@@ -75,6 +77,7 @@ class ScreenAccessibilityService : AccessibilityService() {
             // Preserve framework equality and the original path guard; order is for diagnostics only.
             val activePath = LinkedHashSet<AccessibilityNodeInfo>()
             val pathOrdinals = IntArray(DEPTH_LIMIT)
+            val pathSlots = IntArray(DEPTH_LIMIT)
             val cycles = NodeCycleEvidence()
             suspend fun visit(node: AccessibilityNodeInfo, depth: Int, parentId: String?, windowId: Int, slot: Int) {
                 job.ensureActive()
@@ -93,10 +96,17 @@ class ScreenAccessibilityService : AccessibilityService() {
                 if (!activePath.add(node)) {
                     truncationReasons += "cycle_detected"
                     cycles.record(activePath, pathOrdinals, node, slot)
+                    if (!sampled) {
+                        sampled = true
+                        probe = runCatching {
+                            CyclePathProbe.capture(activePath, pathOrdinals, pathSlots, node, slot, windowId)
+                        }.getOrNull()
+                    }
                     return
                 }
                 try {
                     pathOrdinals[depth - 1] = result.size
+                    pathSlots[depth - 1] = slot
                     val id = "$observationId:${result.size}"
                     val bounds = Rect().also { node.getBoundsInScreen(it) }
                     val retainedNode = AccessibilityNodeInfo.obtain(node)
@@ -170,13 +180,21 @@ class ScreenAccessibilityService : AccessibilityService() {
                 truncated = truncationReasons.isNotEmpty(), truncationReasons = truncationReasons.toList(), windows = windowSnapshots,
                 nodeLimit = NODE_LIMIT, depthLimit = DEPTH_LIMIT, childLimit = CHILD_LIMIT,
                 timeBudgetMs = SNAPSHOT_TIME_BUDGET_MS.toInt())
-            cycles.summary(result.size, SystemClock.elapsedRealtime() - startedAt)?.let { detail ->
+            cycles.summary(result.size, SystemClock.elapsedRealtime() - startedAt)?.let { summary ->
+                // Never spend the primary traversal's budget on diagnosis. No new roots, actions or IDs.
+                val comparison = if (truncationReasons.size != 1) "probe=other_limit" else probe?.compare(
+                    expected = { index -> saved["$observationId:$index"]?.takeIf { it.displayId == displayId }?.node },
+                    allowRead = { job.ensureActive(); !budgetExceeded() },
+                ) ?: "probe=unavailable"
+                job.ensureActive()
+                val detail = "$summary | $comparison"
                 runCatching { (application as? VirtualScreenApplication)?.activityLog?.runtime("node_cycle", "detected", detail) }
                 runCatching { android.util.Log.i("DaiyuScreenCycle", detail) }
             }
             complete = true
             snapshot
         } finally {
+            probe?.close()
             var rootCleanupFailed = false
             roots.forEach { (_, root) ->
                 try { root.recycle() } catch (_: Exception) { rootCleanupFailed = true }
